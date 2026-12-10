@@ -1,0 +1,38 @@
+[project]
+name = "setu-backend"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Prince James Nagar", email = "princenagarjamescoc@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.20.1",
+    "asyncpg>=0.32.0",
+    "bcrypt>=5.1.0",
+    "dnspython>=2.9.2",
+    "fastapi[standard]>=0.165.2",
+    "numpy>=2.5.5",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "pyjwt>=2.15.1",
+    "python-dotenv>=1.2.4",
+    "python-socketio>=5.19.0",
+    "sherpa-onnx>=2.0.4",
+    "sqlalchemy[asyncio]>=2.1.10",
+    "uvicorn[standard]>=0.56.0",
+    "vosk>=0.3.45",
+    "webrtcvad-wheels>=2.0.14.post1",
+]
+
+[dependency-groups]
+dev = [
+    "aiosqlite>=0.22.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"

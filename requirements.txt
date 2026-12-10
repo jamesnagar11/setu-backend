@@ -1,0 +1,16 @@
+fastapi[standard]
+sqlalchemy[asyncio]
+asyncpg
+alembic
+pydantic-settings
+
+
+uvicorn[standard]
+pydantic
+python-dotenv
+python-socketio
+vosk
+webrtcvad-wheels
+
+sherpa-onnx
+numpy

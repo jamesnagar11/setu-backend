@@ -1,0 +1,75 @@
+import asyncio
+import os
+from contextlib import suppress
+from time import monotonic
+
+from qdrant_client import AsyncQdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
+
+COLLECTION = "setu_campus_v1"
+
+
+async def report_wait(started):
+    while True:
+        await asyncio.sleep(10)
+        print(f"Waiting for Qdrant acknowledgment ({monotonic()-started:.0f}s elapsed)...", flush=True)
+
+
+class Store:
+    def __init__(self):
+        self.client = AsyncQdrantClient(
+            url=os.environ["QDRANT_CLUSTER_ENDPOINT"],
+            api_key=os.environ["QDRANT_API_KEY"],
+            timeout=30,
+        )
+
+    async def prepare(self):
+        if not await self.client.collection_exists(COLLECTION):
+            await self.client.create_collection(
+                COLLECTION,
+                vectors_config=models.VectorParams(
+                    size=384, distance=models.Distance.COSINE
+                ),
+            )
+        schema = (await self.client.get_collection(COLLECTION)).config.params.vectors
+        if (
+            getattr(schema, "size", None) != 384
+            or schema.distance != models.Distance.COSINE
+        ):
+            raise ValueError("Incompatible Setu Qdrant collection")
+
+    async def write(self, batch, vectors):
+        points = [
+            models.PointStruct(id=p["id"], payload=p, vector=v)
+            for p, v in zip(batch, vectors, strict=True)
+        ]
+        for attempt in range(4):
+            print(f"Uploading {len(points)} chunks to Qdrant (attempt {attempt+1}/4)...", flush=True)
+            heartbeat = asyncio.create_task(report_wait(monotonic()))
+            try:
+                await self.client.upsert(COLLECTION, points, wait=True)
+                print(f"Qdrant acknowledged {len(points)} chunks.", flush=True)
+                return
+            except (ResponseHandlingException, UnexpectedResponse) as exc:
+                status = getattr(exc, "status_code", None)
+                if attempt == 3 or (
+                    status is not None and status != 429 and status < 500
+                ):
+                    raise
+                print(f"Upload interrupted ({type(exc).__name__}). Retrying in {2**attempt}s.", flush=True)
+            finally:
+                heartbeat.cancel()
+                with suppress(asyncio.CancelledError):
+                    await heartbeat
+            await asyncio.sleep(2**attempt)
+
+    async def retire_alias(self, ids):
+        """Remove previously indexed alias chunks after canonical upserts succeed."""
+        for start in range(0, len(ids), 128):
+            await self.client.delete(
+                COLLECTION,
+                models.PointIdsList(points=ids[start : start + 128]),
+                wait=True,
+            )
+
+

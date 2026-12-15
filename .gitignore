@@ -14,3 +14,5 @@ wheels/
 .venv
 
 /models/
+/data/*
+!/data/iiitbh_urls.csv

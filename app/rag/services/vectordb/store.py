@@ -12,7 +12,29 @@ COLLECTION = "setu_campus_v1"
 async def report_wait(started):
     while True:
         await asyncio.sleep(10)
-        print(f"Waiting for Qdrant acknowledgment ({monotonic()-started:.0f}s elapsed)...", flush=True)
+        print(
+            f"Waiting for Qdrant acknowledgment ({monotonic() - started:.0f}s elapsed)...",
+            flush=True,
+        )
+
+
+KEYWORD_FIELDS = (
+    "document_id",
+    "section_id",
+    "parent_id",
+    "group_id",
+    "kind",
+    "mime",
+    "heading_path",
+    "source_url",
+    "source_aliases",
+    "related_assets",
+    "span_ids",
+    "locators[].scope",
+    "locators[].links",
+    "references[].parent",
+)
+INTEGER_FIELDS = ("position", "locators[].pages")
 
 
 class Store:
@@ -31,6 +53,24 @@ class Store:
                     size=384, distance=models.Distance.COSINE
                 ),
             )
+        await self.validate_collection()
+        await self.ensure_indexes()
+
+    async def ensure_indexes(self):
+        existing = (await self.client.get_collection(COLLECTION)).payload_schema or {}
+        for key in (*KEYWORD_FIELDS, *INTEGER_FIELDS):
+            if key in existing:
+                continue
+            schema = (
+                models.PayloadSchemaType.INTEGER
+                if key in INTEGER_FIELDS
+                else models.PayloadSchemaType.KEYWORD
+            )
+            await self.client.create_payload_index(
+                COLLECTION, field_name=key, field_schema=schema, wait=True
+            )
+
+    async def validate_collection(self):
         schema = (await self.client.get_collection(COLLECTION)).config.params.vectors
         if (
             getattr(schema, "size", None) != 384
@@ -44,7 +84,10 @@ class Store:
             for p, v in zip(batch, vectors, strict=True)
         ]
         for attempt in range(4):
-            print(f"Uploading {len(points)} chunks to Qdrant (attempt {attempt+1}/4)...", flush=True)
+            print(
+                f"Uploading {len(points)} chunks to Qdrant (attempt {attempt + 1}/4)...",
+                flush=True,
+            )
             heartbeat = asyncio.create_task(report_wait(monotonic()))
             try:
                 await self.client.upsert(COLLECTION, points, wait=True)
@@ -56,7 +99,10 @@ class Store:
                     status is not None and status != 429 and status < 500
                 ):
                     raise
-                print(f"Upload interrupted ({type(exc).__name__}). Retrying in {2**attempt}s.", flush=True)
+                print(
+                    f"Upload interrupted ({type(exc).__name__}). Retrying in {2**attempt}s.",
+                    flush=True,
+                )
             finally:
                 heartbeat.cancel()
                 with suppress(asyncio.CancelledError):
@@ -71,5 +117,3 @@ class Store:
                 models.PointIdsList(points=ids[start : start + 128]),
                 wait=True,
             )
-
-

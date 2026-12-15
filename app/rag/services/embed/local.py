@@ -25,3 +25,11 @@ class Embedder:
             normalize_embeddings=True,
             show_progress_bar=False,
         ).tolist()
+
+    def encode_query(self, query: str) -> list[float]:
+        text = "query: " + query
+        if len(self.tokenizer.encode(text, verbose=False)) > self.model.max_seq_length:
+            raise ValueError("Question exceeds the embedding model's token limit")
+        return self.model.encode(
+            text, normalize_embeddings=True, show_progress_bar=False
+        ).tolist()

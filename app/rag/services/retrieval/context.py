@@ -5,6 +5,8 @@ from urllib.parse import urlsplit
 
 from qdrant_client import models
 
+from ..structure import fingerprint
+
 
 def match(key, value):
     return models.FieldCondition(key=key, match=models.MatchValue(value=value))
@@ -77,7 +79,11 @@ def identity(chunk):
         "www.iiitbh.ac.in",
     ) and parsed.path.startswith("/index.php/"):
         url = parsed._replace(path=parsed.path[len("/index.php") :]).geturl()
-    return (url, tuple(meta.get("heading_path") or []), " ".join(chunk.text.split()))
+    return (
+        url,
+        tuple(meta.get("heading_path") or []),
+        meta.get("text_hash") or fingerprint(chunk.text),
+    )
 
 
 def relationships(meta):
@@ -179,3 +185,22 @@ def compatible(anchor, candidate):
         if all(pages) and pages[0].isdisjoint(pages[1]):
             return False
     return True
+
+
+def structural_relation(left, right):
+    """Classify an entire section locally using the same priorities as relationships."""
+    if (
+        not left.get("document_id")
+        or not left.get("section_id")
+        or any(left.get(key) != right.get(key) for key in ("document_id", "section_id"))
+    ):
+        return None
+    if set(left.get("span_ids") or ()).intersection(right.get("span_ids") or ()):
+        return "continuation"
+    parent = left.get("parent_id") or left.get("group_id")
+    if parent and parent in (right.get("parent_id"), right.get("group_id")):
+        return "parent"
+    a, b = left.get("position"), right.get("position")
+    if type(a) is int and type(b) is int and abs(a - b) <= 1:
+        return "neighbor"
+    return "section" if left.get("heading_path") else None

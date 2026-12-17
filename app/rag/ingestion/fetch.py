@@ -93,8 +93,8 @@ class Fetcher:
 
     async def once(self, url):
         for _ in range(8):
-            await self.allowed(url)
             async with self.hosts[urlsplit(url).hostname]:
+                await self.allowed(url)
                 async with self.client.stream("GET", url) as response:
                     if response.is_redirect:
                         url = canonical(urljoin(url, response.headers["location"]))

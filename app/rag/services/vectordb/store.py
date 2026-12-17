@@ -1,5 +1,6 @@
 import asyncio
 import os
+import socket
 from contextlib import suppress
 from time import monotonic
 
@@ -37,6 +38,16 @@ KEYWORD_FIELDS = (
 INTEGER_FIELDS = ("position", "locators[].pages")
 
 
+def dns_failure(error):
+    # HTTPX can wrap the original socket error in multiple transport layers.
+    cause = error.source
+    while cause is not None:
+        if isinstance(cause, socket.gaierror) or getattr(cause, "errno", None) == 11001:
+            return True
+        cause = cause.__cause__ or cause.__context__
+    return "[Errno 11001] getaddrinfo failed" in str(error.source)
+
+
 class Store:
     def __init__(self):
         self.client = AsyncQdrantClient(
@@ -71,12 +82,22 @@ class Store:
             )
 
     async def validate_collection(self):
-        schema = (await self.client.get_collection(COLLECTION)).config.params.vectors
+        for attempt in range(3):
+            try:
+                info = await self.client.get_collection(COLLECTION)
+                break
+            except ResponseHandlingException as exc:
+                if attempt == 2 or not dns_failure(exc):
+                    raise
+                await asyncio.sleep(2**attempt)
+        schema = info.config.params.vectors
         if (
             getattr(schema, "size", None) != 384
             or schema.distance != models.Distance.COSINE
         ):
             raise ValueError("Incompatible Setu Qdrant collection")
+
+        return info.points_count
 
     async def write(self, batch, vectors):
         points = [

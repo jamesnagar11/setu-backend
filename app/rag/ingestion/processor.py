@@ -3,19 +3,20 @@ import csv
 import hashlib
 import json
 import re
-from pebble import ProcessPool
 from typing import TypedDict
 from urllib.parse import urlsplit
 
 import httpx
 from langgraph.graph import END, START, StateGraph
+from pebble import ProcessPool
 
+from ..services.structure import annotate
 from ..services.vectordb.store import Store
 from .catalog import Catalog
-from .quality import disposition
 from .chunkings.rules import chunks
 from .fetch import AGENT, Fetcher, canonical
 from .loaders.files import parse, parse_worker
+from .quality import disposition
 
 EVIDENCE = re.compile(
     r"\.(pdf|docx?|xlsx?|pptx?|jpe?g|png|svg|dwg|webp|mp[34])$", re.IGNORECASE
@@ -188,10 +189,20 @@ async def acquire(selected, seeds, catalog, blobs, args, publish):
                 iterator = iter(urls)
                 while batch := list(islice(iterator, 24)):
                     await asyncio.gather(*(process(url) for url in batch))
-                    await publish(set(batch))
+                    if not getattr(args, "retry_transient", False):
+                        await publish(set(batch))
 
             await drain(selected)
-            if args.limit is None:
+            if getattr(args, "retry_transient", False):
+                new = [
+                    row[0]
+                    for row in db.execute(
+                        "SELECT url FROM direct EXCEPT SELECT url FROM jobs"
+                    )
+                ]
+                await drain(new)
+                selected.extend(new)
+            elif args.limit is None:
                 direct = {r[0] for r in db.execute("SELECT url FROM direct")}
                 await drain(sorted(direct - seeds))
 
@@ -224,7 +235,7 @@ async def cached_vectors(db, embed, batch, model):
     return [cache[key] for key in keys]
 
 
-async def index(catalog, store, args, selected=None, embed=None):
+async def index(catalog, store, args, selected=None, embed=None, *, affected=None):
     from ..services.embed.local import MODEL, Embedder
 
     db = catalog.db
@@ -252,6 +263,10 @@ async def index(catalog, store, args, selected=None, embed=None):
     if embed is None:
         embed = await asyncio.to_thread(Embedder)
     for sources in groups.values():
+        if affected is not None and not any(
+            source[0] in affected for source in sources
+        ):
+            continue
         sources.sort(key=lambda source: ("/index.php/" in source[0], source[0]))
         url, final, mime, digest = sources[0]
         aliases = [s[0] for s in sources]
@@ -280,6 +295,7 @@ async def index(catalog, store, args, selected=None, embed=None):
                         )
                     )
             records = list(chunks(url, title, blocks, embed.tokenizer))
+            annotate(records)
             by_parent = {}
             for record in records:
                 by_parent.setdefault(record["parent_id"], []).extend(record["span_ids"])
@@ -398,6 +414,33 @@ async def index(catalog, store, args, selected=None, embed=None):
             )
 
 
+def retry_urls(db):
+    """Recover temporary fetch failures and interrupted, already extracted jobs."""
+    return [
+        url
+        for url, status, detail in db.execute(
+            "SELECT url,status,detail FROM jobs WHERE status IN ('failed','ready') ORDER BY url"
+        )
+        if status == "ready"
+        or (detail or "").startswith(
+            (
+                "gaierror:",
+                "ConnectionError: robots unavailable:",
+                "ReadTimeout:",
+                "ConnectTimeout:",
+                "ConnectError:",
+                "ReadError:",
+                "RemoteProtocolError:",
+                "PoolTimeout:",
+            )
+        )
+        or re.search(
+            r"^HTTPStatusError: .*?\b(?:408|429|5[0-9]{2})\b",
+            (detail or "").split(" for url")[0],
+        )
+    ]
+
+
 async def run(args):
     root = args.output / ("preview" if args.dry_run else "live")
     blobs = args.output / "originals"
@@ -409,6 +452,12 @@ async def run(args):
     catalog = Catalog(root / "catalog.sqlite")
     store = None if args.dry_run else Store()
     try:
+        retry = getattr(args, "retry_transient", False)
+        if retry:
+            selected = retry_urls(catalog.db)
+            print(f"Retrying {len(selected)} temporary or interrupted jobs.")
+            if not selected:
+                return 0
         for p, targets in parents.items():
             for t in targets:
                 catalog.edge(p, t)
@@ -425,7 +474,25 @@ async def run(args):
         if not args.publish_only:
             await acquire(selected, seeds, catalog, blobs, args, publish)
         # Reconcile aliases and incoming links discovered in later batches.
-        await publish(set(selected) if args.limit is not None else None)
+        if retry:
+            # Group across all sources for correct canonical/alias handling, but
+            # only publish recovered documents and their linked targets.
+            affected = set()
+            for url in selected:
+                if catalog.db.execute(
+                    "SELECT 1 FROM jobs WHERE url=? AND status='ready'", (url,)
+                ).fetchone():
+                    affected.add(url)
+                    affected.update(
+                        row[0]
+                        for row in catalog.db.execute(
+                            "SELECT target FROM edges WHERE parent=?", (url,)
+                        )
+                    )
+            if affected:
+                await index(catalog, store, args, embed=embed, affected=affected)
+        else:
+            await publish(set(selected) if args.limit is not None else None)
         with args.manifest.open(encoding="utf-8-sig", newline="") as manifest_file:
             manifest_rows = [
                 dict(
@@ -446,6 +513,16 @@ async def run(args):
                 (await store.client.count(COLLECTION, exact=True)).count,
             )
         print(json.dumps(report["summary"]), root / "report.json")
+        if retry:
+            return int(
+                any(
+                    catalog.db.execute(
+                        "SELECT status FROM jobs WHERE url=?", (url,)
+                    ).fetchone()[0]
+                    in ("failed", "blocked", "ready", "partial")
+                    for url in selected
+                )
+            )
         return int(
             any(
                 report["summary"].get(s)

@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, ge=1, le=1440)
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7, ge=1, le=90)
 
+    PRELOAD_RETRIEVER: bool = False
+
     VOICE_ENGINE: Literal["vosk", "hinglish-swift"] = "vosk"
     VOICE_VAD_PATH: str = "models/silero_vad.onnx"
     VOICE_MODEL_PATH: str = ""

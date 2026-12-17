@@ -28,4 +28,18 @@ if __name__ == "__main__":
     )
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--limit", type=int)
-    sys.exit(asyncio.run(run(parser.parse_args())))
+    parser.add_argument(
+        "--retry-transient",
+        action="store_true",
+        help="Resume temporary fetch failures from an existing live catalog",
+    )
+    args = parser.parse_args()
+    if args.retry_transient:
+        if args.limit is not None or args.dry_run or args.publish_only:
+            parser.error(
+                "--retry-transient requires a live run without --limit or --publish-only"
+            )
+        if not (args.output / "live/catalog.sqlite").is_file():
+            parser.error("Select an existing live catalog with --output")
+        args.resume = True
+    sys.exit(asyncio.run(run(args)))

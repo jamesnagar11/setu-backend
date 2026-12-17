@@ -28,7 +28,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await init_db()
     try:
         await load_model()
-        yield
+        if settings.PRELOAD_RETRIEVER:
+            from app.rag.services.retrieval import Retriever
+
+            async with Retriever.open() as retriever:
+                _app.state.retriever = retriever
+                yield
+        else:
+            yield
     finally:
         await close_db()
 

@@ -8,14 +8,11 @@ MODEL = "intfloat/multilingual-e5-small"
 class Embedder:
     def __init__(self):
         local = Path(__file__).resolve().parents[4] / "models/multilingual-e5-small"
-        if (local / "model.safetensors").exists():
-            self.model = SentenceTransformer(
-                str(local), device="cpu", local_files_only=True
+        if not (local / "model.safetensors").is_file():
+            raise FileNotFoundError(
+                "Missing E5 weights. Run uv run python scripts/download_models.py"
             )
-        else:
-            self.model = SentenceTransformer(
-                MODEL, revision="614241f622f53c4eeff9890bdc4f31cfecc418b3", device="cpu"
-            )
+        self.model = SentenceTransformer(str(local), device="cpu", local_files_only=True)
         self.tokenizer = self.model.tokenizer
 
     def encode(self, texts):

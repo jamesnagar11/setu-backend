@@ -76,6 +76,7 @@ database_url, connect_args = _prepare_async_database_config(settings.DATABASE_UR
 engine_kwargs: dict[str, Any] = {
     "echo": settings.DB_ECHO,
     "pool_pre_ping": True,
+    "hide_parameters": True,
     "connect_args": connect_args,
 }
 
@@ -102,12 +103,11 @@ async def get_db() -> AsyncIterator[AsyncSession]:
 
 
 async def init_db() -> None:
-    """Create database tables if configured (for local/dev bootstrapping)."""
-    from app.auth import models as _auth_models  # noqa: F401
-    from app.db.base import Base
+    """Keep legacy auth bootstrap. Alembic owns the conversation schema."""
+    from app.auth.models import User
 
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(User.__table__.create, checkfirst=True)
 
 
 async def close_db() -> None:

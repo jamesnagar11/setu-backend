@@ -1,5 +1,6 @@
 """Create one clearly labelled sample chat for a verified account."""
 
+import argparse
 import asyncio
 import sys
 from getpass import getpass
@@ -14,6 +15,13 @@ from app.db.session import AsyncSessionLocal, close_db
 
 
 async def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--memory",
+        choices=["hostel", "placements"],
+        help="End the sample with a topic for follow-up testing",
+    )
+    topic = parser.parse_args().memory
     try:
         for attempt in range(3):
             email = input("Existing Setu account email (Enter to quit): ").strip()
@@ -41,8 +49,17 @@ async def main():
             print("Sample chat ID:", chat.id, flush=True)
             session = await service.start_session(db, user.id, chat.id)
             for i in range(1, 51):
+                question = f"Sample question {i}"
+                if topic and i == 49:
+                    question = "BTech hostel fees?"
+                if topic and i == 50:
+                    question = (
+                        "What are the placement statistics?"
+                        if topic == "placements"
+                        else "What are the hostel fees for first year?"
+                    )
                 turn, _ = await service.accept_turn(
-                    db, user.id, chat.id, session.id, str(i), f"Sample question {i}"
+                    db, user.id, chat.id, session.id, str(i), question
                 )
                 await service.start_turn(db, user.id, chat.id, turn.id)
                 await service.finish_turn(
@@ -54,7 +71,7 @@ async def main():
                     f"Sample answer {i}",
                 )
             _, created = await service.accept_turn(
-                db, user.id, chat.id, session.id, "50", "Sample question 50"
+                db, user.id, chat.id, session.id, "50", question
             )
             if created:
                 raise RuntimeError("Duplicate request created another turn")

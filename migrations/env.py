@@ -8,6 +8,7 @@ from app.auth import models as auth_models  # noqa: F401
 from app.chat import models as chat_models  # noqa: F401
 from app.db.base import Base
 from app.db.session import engine
+from app.memory.summaries import model as memory_model  # noqa: F401
 
 
 def migrate(connection):

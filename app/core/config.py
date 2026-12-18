@@ -3,7 +3,7 @@ import logging
 import secrets
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -27,6 +27,27 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=30, ge=1, le=1440)
     REFRESH_TOKEN_EXPIRE_DAYS: int = Field(default=7, ge=1, le=90)
+
+    MEMORY_WINDOW: int = Field(default=8192, ge=256)
+    MEMORY_OUTPUT_RESERVE: int = Field(default=1024, ge=1)
+    MEMORY_HISTORY_BUDGET: int = Field(default=2400, ge=0)
+    MEMORY_SUMMARY_BUDGET: int = Field(default=600, ge=64)
+    MEMORY_EVIDENCE_BUDGET: int = Field(default=3000, ge=0)
+    MEMORY_RECENT_TURNS: int = Field(default=8, ge=1, le=64)
+    MEMORY_SUMMARY_WORKER: bool = False
+
+    LLM_PROVIDER: Literal["ollama", "openrouter", "openai"] = "ollama"
+    LLM_MODEL: str = Field(default="qwen3:1.7b", min_length=1)
+    OLLAMA_CPU_ONLY: bool = True
+    OLLAMA_BASE_URL: str = "http://localhost:11434"
+    OPENAI_API_KEY: SecretStr = SecretStr("")
+    OPENROUTER_API_KEY: SecretStr = SecretStr("")
+    LLM_TEMPERATURE: float = Field(default=0.2, ge=0, le=2)
+    LLM_MAX_OUTPUT_TOKENS: int = Field(default=512, ge=1)
+    LLM_TIMEOUT_SECONDS: float = Field(default=30, gt=0, le=600)
+    LLM_RETRIES: int = Field(default=2, ge=0, le=4)
+    LLM_CONCURRENCY: int = Field(default=2, ge=1, le=32)
+    LLM_TOOLS: bool = True
 
     PRELOAD_RETRIEVER: bool = False
 
@@ -75,7 +96,10 @@ class Settings(BaseSettings):
                 self.ENVIRONMENT,
             )
             self.JWT_SECRET_KEY = _DEV_FALLBACK_SECRET
-        elif self.ENVIRONMENT in ("production", "staging") and len(self.JWT_SECRET_KEY) < 32:
+        elif (
+            self.ENVIRONMENT in ("production", "staging")
+            and len(self.JWT_SECRET_KEY) < 32
+        ):
             raise ValueError(
                 "JWT_SECRET_KEY must be at least 32 characters in staging/production environments."
             )

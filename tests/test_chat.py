@@ -5,8 +5,7 @@ from uuid import UUID, uuid4
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import event, func, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy import func, select
 
 from app.chat import service
 from app.chat.models import (
@@ -21,34 +20,8 @@ from app.chat.models import (
 from app.chat.repositories.messages import history
 from app.chat.schemas.message import Source
 from app.core.exceptions import ConflictError, NotFoundError
-from app.db.base import Base
 from app.db.session import get_db
 from app.main import create_app
-
-
-@pytest_asyncio.fixture
-async def sessions(tmp_path):
-    url = os.getenv("SETU_CHAT_TEST_URL")
-    if (
-        url
-        and not url.startswith("postgresql+asyncpg://postgres:")
-        or url
-        and "@127.0.0.1:" not in url
-    ):
-        raise ValueError("Expected a disposable local PostgreSQL URL")
-    engine = create_async_engine(url or f"sqlite+aiosqlite:///{tmp_path / 'chat.db'}")
-    if not url:
-
-        @event.listens_for(engine.sync_engine, "connect")
-        def keys(conn, _):
-            conn.execute("PRAGMA foreign_keys=ON")
-
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-    try:
-        yield async_sessionmaker(engine, expire_on_commit=False)
-    finally:
-        await engine.dispose()
 
 
 @pytest_asyncio.fixture

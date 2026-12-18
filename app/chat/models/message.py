@@ -8,6 +8,7 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     String,
     UniqueConstraint,
 )
@@ -34,6 +35,7 @@ class Message(Base):
             ondelete="CASCADE",
         ),
         UniqueConstraint("chat_id", "sequence"),
+        Index("ix_chat_message_role_seq", "chat_id", "role", "sequence"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     chat_id: Mapped[UUID]

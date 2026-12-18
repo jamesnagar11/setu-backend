@@ -1,15 +1,19 @@
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from socketio import ASGIApp
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from socketio import ASGIApp
 
+from app.agent.providers import create_provider
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
 from app.db.session import close_db, init_db
+from app.memory.service import MemoryService
+from app.memory.summaries.llm import LLMSummarizer
 from app.voice import load_model, sio
 
 
@@ -26,8 +30,21 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Manage application startup and shutdown lifecycle."""
     if settings.AUTO_CREATE_TABLES:
         await init_db()
+    provider = None
+    worker = None
     try:
+        provider = _app.state.llm = create_provider()
+        summarizer = LLMSummarizer(
+            provider,
+            f"{settings.LLM_PROVIDER}/{settings.LLM_MODEL}",
+            settings.MEMORY_WINDOW - settings.MEMORY_OUTPUT_RESERVE,
+        )
+        memory = _app.state.memory = MemoryService(
+            counter=provider.counter, summarizer=summarizer
+        )
         await load_model()
+        if settings.MEMORY_SUMMARY_WORKER:
+            worker = asyncio.create_task(memory.summaries.worker())
         if settings.PRELOAD_RETRIEVER:
             from app.rag.services.retrieval import Retriever
 
@@ -37,6 +54,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         else:
             yield
     finally:
+        if worker:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        if provider:
+            await provider.aclose()
         await close_db()
 
 

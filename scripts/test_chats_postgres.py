@@ -101,7 +101,14 @@ asyncio.run(setup())""",
             else:
                 run("-m", "alembic", "downgrade", "base")
                 run("-m", "alembic", "upgrade", "head")
-            run("-m", "pytest", "tests/test_chat.py", "-q", "--tb=short")
+            run(
+                "-m",
+                "pytest",
+                "tests/test_chat.py",
+                "tests/test_memory.py",
+                "-q",
+                "--tb=short",
+            )
     finally:
         docker("stop", container)
 

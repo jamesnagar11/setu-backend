@@ -12,6 +12,41 @@ from app.memory.context.budget import Counter
 class ProviderError(Exception):
     """Only expose stable diagnostics, never provider bodies or credentials."""
 
+    @property
+    def public_code(self) -> str:
+        message = str(self)
+        status = message.removeprefix("Provider HTTP ")
+        if (
+            status != message
+            and len(status) == 3
+            and status.isascii()
+            and status.isdigit()
+        ):
+            return f"provider_http_{status}"
+        return {
+            "Generation timed out": "provider_timeout",
+            "Provider connection failed": "provider_connection_failed",
+            "Request exceeds configured context window": "full_evidence_exceeds_budget",
+            "Output token limit reached": "provider_output_limit",
+            "Empty provider response": "provider_empty_response",
+            "Unexpected stream choice": "provider_unexpected_choice",
+            "Incomplete or rejected stream": "provider_incomplete_stream",
+            "Provider reported a stream error": "provider_stream_error",
+            "Invalid provider stream or configuration": "provider_invalid_stream",
+            "Unsupported tool": "provider_tool_unsupported",
+            "Duplicate tool request": "provider_tool_duplicate",
+            "Tool budget exceeded": "provider_tool_limit",
+            "Late tool call": "provider_tool_late",
+            "Malformed tool request": "provider_tool_malformed",
+            "Incomplete tool request": "provider_tool_incomplete",
+            "Invalid tool index": "provider_tool_malformed",
+            "Tool arguments too large": "provider_tool_oversized",
+        }.get(message, "provider_failed")
+
+
+class ToolRequestError(ProviderError):
+    """A tool batch that must be discarded before execution."""
+
 
 class ToolCall(BaseModel):
     model_config = ConfigDict(extra="forbid")

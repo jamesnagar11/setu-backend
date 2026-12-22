@@ -1,13 +1,17 @@
 import asyncio
+import math
 import os
 import socket
 from contextlib import suppress
 from time import monotonic
 
+import httpx
 from qdrant_client import AsyncQdrantClient, models
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
-COLLECTION = "setu_campus_v1"
+from ...corpus import corpus
+
+COLLECTION = corpus.collection
 
 
 async def report_wait(started):
@@ -20,6 +24,8 @@ async def report_wait(started):
 
 
 KEYWORD_FIELDS = (
+    "search_role",
+    "source_scope",
     "document_id",
     "section_id",
     "parent_id",
@@ -50,10 +56,14 @@ def dns_failure(error):
 
 class Store:
     def __init__(self):
+        self._first_write = True
         self.client = AsyncQdrantClient(
             url=os.environ["QDRANT_CLUSTER_ENDPOINT"],
             api_key=os.environ["QDRANT_API_KEY"],
             timeout=30,
+            limits=httpx.Limits(
+                max_connections=32, max_keepalive_connections=12, keepalive_expiry=45
+            ),
         )
 
     async def prepare(self):
@@ -99,11 +109,64 @@ class Store:
 
         return info.points_count
 
+    async def _confirmed(self, points):
+        """A lost response can hide a successful write. IDs alone may be stale."""
+        try:
+            records = await self.client.retrieve(
+                COLLECTION,
+                ids=[p.id for p in points],
+                with_payload=True,
+                with_vectors=True,
+            )
+        except (ResponseHandlingException, UnexpectedResponse, httpx.TransportError):
+            return False
+
+        found = {r.id: r for r in records}
+        for point in points:
+            record = found.get(point.id)
+            if record is None or record.payload != point.payload:
+                return False
+            # Qdrant normalizes cosine vectors and stores float32 components.
+            vector = record.vector
+            if not isinstance(vector, list) or len(vector) != len(point.vector):
+                return False
+            norm = math.hypot(*point.vector)
+            if not norm or not all(
+                math.isclose(a / norm, b, abs_tol=1e-6)
+                for a, b in zip(point.vector, vector, strict=True)
+            ):
+                return False
+        print(
+            f"Verified {len(points)} existing Qdrant payloads and vectors.", flush=True
+        )
+        return True
+
     async def write(self, batch, vectors):
         points = [
             models.PointStruct(id=p["id"], payload=p, vector=v)
             for p, v in zip(batch, vectors, strict=True)
         ]
+        # Only the first pending batch can straddle a previous process failure.
+        if self._first_write:
+            self._first_write = False
+            if await self._confirmed(points):
+                return
+        # Large metadata can turn even a 32-point request into several MB.
+        # Keep the original checkpoint boundary and never split a single point.
+        group = []
+        size = 0
+        for point in points:
+            length = len(point.model_dump_json().encode()) + 1
+            if group and size + length > 1024 * 1024:
+                await self._upload(group)
+                group = []
+                size = 0
+            group.append(point)
+            size += length
+        if group:
+            await self._upload(group)
+
+    async def _upload(self, points, *, split=True):
         for attempt in range(4):
             print(
                 f"Uploading {len(points)} chunks to Qdrant (attempt {attempt + 1}/4)...",
@@ -114,14 +177,39 @@ class Store:
                 await self.client.upsert(COLLECTION, points, wait=True)
                 print(f"Qdrant acknowledged {len(points)} chunks.", flush=True)
                 return
-            except (ResponseHandlingException, UnexpectedResponse) as exc:
+            except (
+                ResponseHandlingException,
+                UnexpectedResponse,
+                httpx.TransportError,
+            ) as exc:
+                heartbeat.cancel()
                 status = getattr(exc, "status_code", None)
+                cause = getattr(exc, "source", exc)
+                if isinstance(
+                    cause,
+                    (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError),
+                ) or status in (502, 503, 504):
+                    if await self._confirmed(points):
+                        return
+                    if (
+                        split
+                        and attempt == 1
+                        and len(points) > 8
+                        and isinstance(cause, httpx.ReadTimeout)
+                    ):
+                        print(
+                            "Repeated read timeout. Retrying in groups of 8.",
+                            flush=True,
+                        )
+                        for offset in range(0, len(points), 8):
+                            await self._upload(points[offset : offset + 8], split=False)
+                        return
                 if attempt == 3 or (
                     status is not None and status != 429 and status < 500
                 ):
                     raise
                 print(
-                    f"Upload interrupted ({type(exc).__name__}). Retrying in {2**attempt}s.",
+                    f"Upload interrupted ({type(cause).__name__}). Retrying in {2**attempt}s.",
                     flush=True,
                 )
             finally:

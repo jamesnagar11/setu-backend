@@ -1,0 +1,61 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Setu · Passage review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f5;color:#192f36;font:15px/1.5 system-ui,sans-serif}header{background:#10383e;color:white;padding:24px 5vw}header small{letter-spacing:.16em;color:#92dfc6;font-weight:700}h1{font-size:clamp(26px,3.4vw,42px);line-height:1.1;margin:10px 0}main{margin:auto;width:min(1360px,92vw);padding:20px 0 70px}h2,h3,p{margin:0 0 10px}h2{font-size:21px}h3{font-size:17px}section,article,.pane{background:white;border:1px solid #d9e2e0;border-radius:12px;padding:18px;min-width:0;margin-bottom:14px}.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr));gap:14px}table{border-collapse:collapse;width:100%;font-size:14px}td,th{padding:5px;border-bottom:1px solid #edf1ef;text-align:right}td:first-child,th:first-child{text-align:left}td:last-child{font-weight:650;color:#006753}.muted,small{color:#50656b;font-size:13px}a{color:#006c62}summary{cursor:pointer;color:#135c59;font-weight:600}details{margin:8px 0}label{display:block;font-size:13px;font-weight:650}button,input,select{font:inherit;border:1px solid #b0c4c0;border-radius:6px;background:white;color:inherit;padding:9px;margin:4px 0;max-width:100%}button{cursor:pointer;background:#e9f5f1;font-size:13px;font-weight:600}button:hover{background:#cae9df}input,select{width:100%}.controls{display:grid;grid-template-columns:2fr 1.6fr 1.4fr;gap:10px}.badge{font-size:12px;border-radius:4px;background:#e7edee;padding:3px 6px;margin-right:5px;display:inline-block;margin-bottom:4px}.good{background:#d8f4e8;color:#045849}.bad{background:#fff0d4;color:#864d00}.pane{background:#eef3f2;padding:12px}article{padding:14px;font-size:14px}article p{white-space:pre-wrap}article,section,.pane{overflow-wrap:anywhere}article:last-child{margin:0}mark{background:#ffe291}hr{border:0;border-top:1px solid #d2dfdc;margin:12px 0}code{font-size:12px}.t{font-weight:600;color:#086352}#versions{align-items:start}#feedback{font-size:13px}.guide{max-width:68ch}#selection{margin:6px 0}#question{margin-top:14px}#question b{display:block}#summary{overflow:auto}@media(max-width:760px){.controls{grid-template-columns:1fr}main{width:94vw}section{padding:12px}}
+</style>
+<header><small>SETU &nbsp; / &nbsp; ITERATION 04</small><h1>Did the answer survive ingestion?</h1><div id="intro"></div></header>
+<main><div class="cols"><section id="summary"></section><section class="guide"><h2>How to judge a passage</h2>
+<p>Read the question, then look only at the body. Can you answer it with the right subject, units, conditions and exceptions? Open the parser blocks to see whether an important detail was separated or lost.</p>
+<p><b>Parsed</b> checks the saved source blocks. <b>Stored</b> checks all chunk bodies. <b>Primary</b> checks bodies eligible for search. A reference may still appear during relationship expansion.</p>
+<p><span class="badge good">together</span> All expected phrases occur in one item. <span class="badge bad">split</span> They occur across items. <span class="badge bad">missing</span> At least one is absent. These checks never count the injected heading as proof.</p>
+<p class="muted">A short label can be a complete fact. Repetition can be legitimate. Flags invite review, never automatic deletion. Matching phrases cannot prove factual accuracy, completeness or retrieval rank.</p><details><summary>Coverage and provenance</summary><div id="coverage"></div></details></section></div>
+<section><h2>Inspect a source</h2><div class="controls">
+<label>Page<select id="page"></select></label><label>Show<select id="mode"><option value="gold">Expected facts</option><option value="body">All primary candidates</option><option value="review">Flagged primary candidates</option><option value="repeated">Repeated primary text</option><option value="reference">References</option><option value="navigation">Navigation</option><option value="heading">Headings</option><option value="all">All stored chunks</option></select></label>
+<label>Search inside this page<input id="find" placeholder="Body, heading or ID"></label></div>
+<div id="selection"></div><div id="question"></div>
+<div id="shortcuts"><button data-example="repeated">Repeated boilerplate</button> <button data-example="control">Inspect Home</button> <button data-example="short">Inspect short text</button> <button data-example="lost">Recovered facts</button> <button data-example="all">See whole page</button></div>
+<div id="feedback"></div></section><div id="versions" class="cols"></div>
+</main>
+<script type="application/json" id="snapshot">__DATA__</script>
+<script>
+const data=JSON.parse(document.getElementById('snapshot').textContent), $=id=>document.getElementById(id);
+const nameOf=k=>({v3:"Original v3",v5:"Compact v5",pilot:"Pilot v6",v6:"Structured v6",v7:"Structured v7"}[k]);
+const esc=s=>String(s??"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;").replaceAll("'","&#39;");
+const badge=(s,kind="")=>'<span class="badge '+kind+'">'+esc(s)+'</span>';
+const versions=[data.old,data.current],current=p=>p.versions[data.current];
+$("intro").textContent=data.paired+" identical source files compared · "+data.pages.length+" pages available for inspection · Offline snapshot";
+$("summary").innerHTML='<h2>Same pages, different preparation</h2><table><tr><th>Measure</th>'+versions.map(v=>'<th>'+nameOf(v)+'</th>').join('')+'</tr>'+Object.keys(data.stats[data.old]).map(k=>'<tr><td>'+esc(k)+'</td>'+versions.map(v=>'<td>'+esc(data.stats[v][k]??'—')+'</td>').join('')+'</tr>').join('')+'</table><small>Counts include only matched URLs with the same file digest. Repetition counts occurrences across the reviewed pages.</small>';
+$("coverage").innerHTML='<p>'+data.total+' matching URLs with stored evidence. Current catalog jobs across all URLs: '+Object.entries(data.jobs).map(([k,v])=>esc(k)+' '+v).join(', ')+'.</p><p>Matched local search indexes: '+data.indexes.map(nameOf).join(', ')+'. Otherwise the role is taken from the stored payload. An unset role is unknown. This is a local catalog audit, not a live Qdrant query.</p><p>Annotated questions are checks against saved source text. For unlabelled sources, supply your own question and inspect the original. Confirm currency independently.</p>';
+data.pages.forEach((p,i)=>$("page").add(new Option((p.url.split('/').pop()||p.url)+" · "+current(p).primary,i)));
+function example(kind){
+ let i=data.pages.findIndex(p=>kind==="lost"?p.versions[data.old]?.primary!=="together"&&current(p).primary==="together":current(p).items.some(x=>x.flags.includes(kind)&&(kind==="control"?x.body.trim().toLowerCase()==="home":x.role==="body")));
+ if(i>=0)$("page").value=i;
+ $("mode").value=({lost:"gold",control:"all",repeated:"repeated",short:"review"})[kind]||"all";
+ $("find").value=kind==="control"?"Home":"";
+ if(kind==="short"&&i>=0)$("find").value=current(data.pages[i]).items.find(x=>x.role==="body"&&x.flags.includes("short")).id;
+ draw();
+}
+function draw(){
+ const p=data.pages[+$("page").value], mode=$("mode").value,q=$("find").value.trim().toLowerCase(), expected=p.terms.map(t=>t.toLowerCase());
+ $("selection").innerHTML=/^https?:\/\//i.test(p.url)?'<a target="_blank" rel="noopener noreferrer" href="'+esc(p.url)+'">'+esc(p.url)+' ↗</a>':esc(p.url);
+ $("question").innerHTML=p.terms.length?'<b>'+esc(p.questions[0])+'</b><div>'+p.questions.slice(1).map(esc).join(' · ')+'</div><small>Expected together &nbsp;</small>'+p.terms.map(t=>badge(t)).join(''):'No annotated facts for this page. Read the original and inspect the primary candidates.';
+ $("feedback").textContent="Comparing the saved text for this URL. Click any passage’s details to trace it to its parsed blocks.";
+ $("versions").innerHTML=data.profiles.filter(v=>p.versions[v]).map(v=>{
+  const z=p.versions[v], xs=z.items.filter(x=>{
+   const match=mode==="all"||mode==="gold"&&(!expected.length?x.role==="body":expected.some(t=>x.body.toLowerCase().includes(t)))||mode==="review"&&x.role==="body"&&x.flags.length||mode==="repeated"&&x.role==="body"&&x.copies>=3||!["gold","all","review","repeated"].includes(mode)&&mode===x.role;
+   return match&&[x.body,x.label,x.id,...x.path].join(" ").toLowerCase().includes(q)
+  });
+  let view='<div class="pane"><h3>'+nameOf(v)+'</h3>'+ (z.digest!==current(p).digest?badge("Different source file","bad"):"")+'<small>'+z.nblocks+' blocks · '+z.items.length+' chunks · '+xs.length+' shown</small><div>'+["parsed","all","primary"].map(k=>badge((k==="all"?"stored":k)+" · "+z[k],z[k]==="together"?"good":z[k]==="unlabelled"?"":"bad")).join('')+'</div><hr>';
+  if(!xs.length)view+='<p>No matching passages. Change the filter to inspect other roles.</p>';
+  return view+xs.map(x=>{
+   let body=esc(x.body);
+   for(const term of p.terms)body=body.replaceAll(esc(term),s=>'<mark>'+s+'</mark>');
+   return '<article>'+badge(x.role,x.role==="body"?"good":"")+badge(x.kind)+x.flags.map(f=>badge(f==="repeated"?x.copies+" pages":f,"bad")).join('')+'<p class="t">'+esc(x.path.join(' › ')||'No section heading')+'</p><p>'+body+'</p><details><summary>Parser blocks and metadata</summary><small>Stored role · '+esc(x.stored)+'<br>Search role · '+esc(x.role)+'<br>Added prefix · '+esc(x.label||"None")+'<br>Chunk · '+esc(x.id)+(x.canonical?'<br>Canonical point · '+esc(x.canonical):'')+(x.aliases.length>1?'<br>Source URLs · '+x.aliases.map(esc).join('<br>'):'')+'<br>Section · '+esc(x.section)+'<br>Position · '+esc(x.position)+'</small>'+x.blocks.map(b=>'<hr><small>'+esc([b.kind,...b.path,b.caption,b.fallback,...(b.assets||[]),b.pages.join(", ")].filter(Boolean).join(" · "))+'</small><p>'+esc(b.text)+'</p>').join('')+'</details></article>';
+  }).join('')+'</div>'
+ }).join('');
+}
+$("page").onchange=()=>{$("find").value="";draw()};$("mode").onchange=()=>{$("find").value="";draw()};$("find").oninput=draw;
+document.querySelectorAll("button").forEach(b=>b.onclick=()=>example(b.dataset.example));
+example("lost");
+</script></html>

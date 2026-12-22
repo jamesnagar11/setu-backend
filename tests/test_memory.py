@@ -58,22 +58,25 @@ async def test_followups(sessions, chat):
     ctx = await memory.prepare(
         *ids, system="sys", question="Is mess included?", evidence=("ref",)
     )
-    assert "hostel" in ctx.retrieval_query
+    assert ctx.retrieval_query == "Is mess included?"
     assert "obsolete" not in str(ctx.messages)
     assert (
         ctx.messages[2]["tool_call"]["id"] == ctx.messages[3]["tool_call_id"] == "tool1"
     )
     assert ctx.messages[3]["result"] == {"name": "pdf"}
-    assert "evidence" in ctx.messages[-2]["content"]
+    assert ctx.evidence == ("ref",) and not any(
+        "evidence" in str(m) for m in ctx.messages
+    )
     narrow = MemoryService(sessions, budget=Budget(history=100))
     ctx = await narrow.prepare(*ids, system="sys", question="And mess?")
     assert len(ctx.messages) == 2 and ctx.omitted
     ctx = await memory.prepare(*ids, system="sys", question="What about placements?")
-    assert ctx.retrieval_query == "What about placements?" and len(ctx.messages) == 2
+    assert ctx.retrieval_query == "What about placements?" and len(ctx.messages) > 2
     await ask("Placement stats?")
     ctx = await memory.prepare(*ids, system="sys", question="What about last year?")
-    assert ctx.retrieval_query == "Placement stats? — What about last year?"
-    assert "hostel" not in str(ctx.messages)
+    # Raw memory no longer guesses topics. The workflow resolves the query.
+    assert ctx.retrieval_query == "What about last year?"
+    assert "Placement stats?" in str(ctx.messages)
 
 
 @pytest.mark.asyncio
@@ -207,7 +210,9 @@ def test_counting_and_oversized_input():
     ctx = build(**opts, budget=b)
     assert ctx.tokens["input"] <= 236 and "evidence:0" in ctx.omitted
     custom = Counter(name="test", chat_template=lambda messages: len(messages) * 20)
-    assert build(**opts, counter=custom, budget=b).tokens["input"] == 80
+    assert build(**opts, counter=custom, budget=b).tokens["input"] == 40 + len(
+        '"small"'
+    )
     with pytest.raises(ValueError):
         build(system="sys", question="ह" * 100, recent=[], budget=b)
 
@@ -267,7 +272,9 @@ async def test_inspection_cli(sessions, monkeypatch, capsys):
     )
     await inspect_memory.main()
     result = json.loads(capsys.readouterr().out)
-    assert result["summary_version"] and "hostel" in result["retrieval_query"]
+    assert (
+        result["summary_version"] and result["retrieval_query"] == "Is mess included?"
+    )
     assert (
         result["tokens"]["input"] + result["tokens"]["output_reserve"]
         <= result["tokens"]["window"]

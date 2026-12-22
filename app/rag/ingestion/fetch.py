@@ -5,6 +5,7 @@ import socket
 import tempfile
 from collections import defaultdict
 from pathlib import Path
+from time import monotonic
 from urllib.parse import quote, urldefrag, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
@@ -31,7 +32,8 @@ class Fetcher:
         self.unavailable = {}
         self.locks = defaultdict(asyncio.Lock)
 
-    async def allowed(self, url):
+    @staticmethod
+    async def public_origin(url):
         p = urlsplit(url)
         addresses = await asyncio.get_running_loop().getaddrinfo(
             p.hostname,
@@ -40,23 +42,45 @@ class Fetcher:
         )
         if any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
             raise ValueError("non-public destination")
-        origin = f"{p.scheme}://{p.netloc}"
+        return f"{p.scheme}://{p.netloc}"
+
+    async def robots(self, origin):
+        url = origin + "/robots.txt"
+        for _ in range(6):
+            response = await self.client.get(url, timeout=8, follow_redirects=False)
+            if not response.is_redirect:
+                return response
+            if "location" not in response.headers:
+                break
+            url = canonical(urljoin(url, response.headers["location"]))
+            await self.public_origin(url)
+        raise ConnectionError("robots unavailable: redirect limit")
+
+    async def allowed(self, url):
+        origin = await self.public_origin(url)
         async with self.locks[origin]:
             if origin in self.unavailable:
-                raise ConnectionError(self.unavailable[origin])
+                retry_at, message = self.unavailable[origin]
+                if monotonic() < retry_at:
+                    raise ConnectionError(message)
+                del self.unavailable[origin]
             if origin not in self.rules:
                 for attempt in range(3):
                     try:
-                        r = await self.client.get(origin + "/robots.txt", timeout=8)
+                        r = await self.robots(origin)
                         if r.status_code >= 500 or r.status_code == 429:
                             r.raise_for_status()
                         break
                     except httpx.HTTPError as exc:
                         if attempt == 2:
-                            self.unavailable[origin] = (
-                                f"robots unavailable: {type(exc).__name__}"
+                            reason = (
+                                f"HTTP {exc.response.status_code}"
+                                if isinstance(exc, httpx.HTTPStatusError)
+                                else type(exc).__name__
                             )
-                            raise ConnectionError(self.unavailable[origin]) from exc
+                            message = f"robots unavailable: {reason}"
+                            self.unavailable[origin] = (monotonic() + 60, message)
+                            raise ConnectionError(message) from exc
                         await asyncio.sleep(2**attempt)
                 rules = RobotFileParser()
                 if r.status_code >= 500 or r.status_code == 429:

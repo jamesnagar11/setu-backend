@@ -1,12 +1,15 @@
 """Load a bounded set of whole turns in user-request order."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, literal, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.chat.models import Message, Role, ToolCall, Turn, TurnStatus
+
+from ..summaries.model import Summary
 
 
 @dataclass(frozen=True)
@@ -16,6 +19,7 @@ class Exchange:
     status: TurnStatus
     messages: tuple[dict, ...]
     sequences: tuple[int, ...]
+    workflow_context: dict | None = None
 
 
 def assemble(
@@ -83,7 +87,7 @@ async def load(
 ) -> list[Exchange]:
     """Caller checks ownership. Two bounded queries plus one for structured tools."""
     stmt = (
-        select(Message.turn_id, Message.sequence, Turn.status)
+        select(Message.turn_id, Message.sequence, Turn.status, Turn.workflow_context)
         .join(Turn, Turn.id == Message.turn_id)
         .where(
             Message.chat_id == chat_id,
@@ -107,7 +111,7 @@ async def load(
     ).all()
     if not starts:
         return []
-    groups: dict[UUID, list[Message]] = {turn: [] for turn, _, _ in starts}
+    groups: dict[UUID, list[Message]] = {turn: [] for turn, _, _, _ in starts}
     calls: dict[UUID, list[ToolCall]] = {turn: [] for turn in groups}
     for m in await db.scalars(
         select(Message)
@@ -124,4 +128,82 @@ async def load(
             select(ToolCall).where(ToolCall.turn_id.in_(groups.keys()))
         ):
             calls[call.turn_id].append(call)
-    return [assemble(seq, status, groups[t], calls[t]) for t, seq, status in starts]
+    return [
+        replace(assemble(seq, status, groups[t], calls[t]), workflow_context=ctx)
+        for t, seq, status, ctx in starts
+    ]
+
+
+async def prior(
+    db: AsyncSession, chat_id: UUID, before: int, limit: int
+) -> tuple[Summary | None, list[Exchange]]:
+    """Read a single consistent snapshot, including empty and summarized chats.
+
+    Limit user turns before joining any messages. A tool request joins at most
+    one call, so neither long chats nor tool pairs cause a per-turn query.
+    """
+    latest = (
+        select(Summary)
+        .where(Summary.chat_id == chat_id, Summary.last_message_seq < before)
+        .order_by(Summary.version.desc())
+        .limit(1)
+        .cte("latest")
+    )
+    summary = aliased(Summary, latest)
+    boundary = func.coalesce(select(latest.c.through_seq).scalar_subquery(), 0)
+    starts = (
+        select(Message.turn_id, Message.sequence, Turn.status, Turn.workflow_context)
+        .join(Turn, Turn.id == Message.turn_id)
+        .where(
+            Message.chat_id == chat_id,
+            Message.role == Role.user,
+            Message.sequence > boundary,
+            Message.sequence < before,
+            Turn.status.in_(
+                [TurnStatus.completed, TurnStatus.interrupted, TurnStatus.failed]
+            ),
+        )
+        .order_by(Message.sequence.desc())
+        .limit(limit)
+        .subquery()
+    )
+    stmt = (
+        select(
+            summary,
+            starts.c.sequence,
+            starts.c.status,
+            starts.c.workflow_context,
+            Message,
+            ToolCall,
+        )
+        .select_from(select(literal(1)).subquery())
+        .outerjoin(latest, true())
+        .outerjoin(starts, true())
+        .outerjoin(
+            Message,
+            (Message.turn_id == starts.c.turn_id)
+            & (Message.chat_id == chat_id)
+            & (Message.sequence < before),
+        )
+        .outerjoin(
+            ToolCall,
+            (ToolCall.request_message_id == Message.id)
+            & (ToolCall.turn_id == Message.turn_id),
+        )
+        .order_by(starts.c.sequence.desc(), Message.sequence)
+    )
+    groups: dict[
+        int, tuple[TurnStatus, dict | None, list[Message], list[ToolCall]]
+    ] = {}
+    current = None
+    for current, seq, status, context, msg, call in await db.execute(stmt):
+        if msg is None:
+            continue
+        _, _, messages, calls = groups.setdefault(seq, (status, context, [], []))
+        messages.append(msg)
+        if call is not None:
+            calls.append(call)
+    return current, [
+        replace(assemble(seq, status, messages, calls), workflow_context=ctx)
+        for seq, (status, ctx, messages, calls) in groups.items()
+    ]

@@ -7,6 +7,7 @@ from .base import (
     Text,
     Tool,
     ToolCall,
+    ToolRequestError,
     Usage,
 )
 from .factory import create_provider
@@ -20,6 +21,7 @@ __all__ = [
     "Text",
     "Tool",
     "ToolCall",
+    "ToolRequestError",
     "Usage",
     "create_provider",
 ]

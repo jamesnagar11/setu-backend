@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,6 +15,8 @@ from app.db.session import close_db, init_db
 from app.memory.service import MemoryService
 from app.memory.summaries.llm import LLMSummarizer
 from app.voice import load_model, sio
+from app.workflow.intent import open_classifier
+from app.workflow.runtime import LazySearch, Workflow
 
 
 def configure_logging() -> None:
@@ -45,13 +47,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await load_model()
         if settings.MEMORY_SUMMARY_WORKER:
             worker = asyncio.create_task(memory.summaries.worker())
-        if settings.PRELOAD_RETRIEVER:
-            from app.rag.services.retrieval import Retriever
-
-            async with Retriever.open() as retriever:
-                _app.state.retriever = retriever
-                yield
-        else:
+        async with AsyncExitStack() as stack:
+            search = LazySearch(stack)
+            _app.state.workflow = Workflow(
+                memory, provider, search, classifier=await open_classifier(stack)
+            )
+            if settings.PRELOAD_RETRIEVER:
+                _app.state.retriever = await search.open()
             yield
     finally:
         if worker:

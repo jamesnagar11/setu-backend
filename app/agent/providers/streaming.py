@@ -5,7 +5,15 @@ import re
 from collections.abc import AsyncIterator
 from uuid import uuid4
 
-from .base import Event, Finished, ProviderError, Text, ToolCall, Usage
+from .base import (
+    Event,
+    Finished,
+    ProviderError,
+    Text,
+    ToolCall,
+    ToolRequestError,
+    Usage,
+)
 
 
 class Visible:
@@ -112,24 +120,39 @@ async def decode(
             if not choices:
                 continue
             choice = choices[0]
-            if reason or choice.get("index", 0) != 0 or len(choices) != 1:
+            if choice.get("index", 0) != 0 or len(choices) != 1:
                 raise ProviderError("Unexpected stream choice")
             delta = choice["delta"]
+            if reason is not None:
+                # OpenRouter can repeat the final choice in its usage trailer.
+                # Accept only accounting metadata, never more output or a new outcome.
+                if (
+                    packet.get("usage")
+                    and choice.get("finish_reason") in (None, reason)
+                    and delta.get("role") in (None, "assistant")
+                    and not any(value for key, value in delta.items() if key != "role")
+                ):
+                    continue
+                raise ProviderError("Unexpected stream choice")
             reason = choice.get("finish_reason")
         text = visible.feed(delta.get("content") or "")
         if text:
             emitted = True
             yield Text(text)
         for fragment in delta.get("tool_calls") or []:
+            if not isinstance(fragment, dict) or not isinstance(
+                fragment.get("function", {}), dict
+            ):
+                raise ToolRequestError("Malformed tool request")
             fn = fragment.get("function", {})
-            idx = len(parts) if native else fragment["index"]
+            idx = len(parts) if native else fragment.get("index")
             if type(idx) != int or not 0 <= idx < 16:
-                raise ProviderError("Invalid tool index")
+                raise ToolRequestError("Invalid tool index")
             if native:
                 parts[idx] = {
                     "id": fragment.get("id") or uuid4().hex,
-                    "name": fn["name"],
-                    "arguments": fn["arguments"],
+                    "name": fn.get("name"),
+                    "arguments": fn.get("arguments"),
                 }
             else:
                 part = parts.setdefault(idx, {"id": "", "name": "", "arguments": ""})
@@ -139,9 +162,11 @@ async def decode(
                     ("arguments", fn.get("arguments")),
                 ):
                     if value is not None:
+                        if not isinstance(value, str):
+                            raise ToolRequestError("Malformed tool request")
                         size += len(value)
                         if size > 65536:
-                            raise ProviderError("Tool arguments too large")
+                            raise ToolRequestError("Tool arguments too large")
                         part[key] += value
         if done:
             break
@@ -150,22 +175,33 @@ async def decode(
     if visible.tail and not visible.hidden:
         emitted = True
         yield Text(visible.tail)
+    if reason == "length" and (parts or not emitted):
+        raise ProviderError("Output token limit reached")
     if parts:
-        if reason == "length" or (not native and reason != "tool_calls"):
-            raise ProviderError("Incomplete tool request")
+        if not native and reason != "tool_calls":
+            raise ToolRequestError("Incomplete tool request")
         calls: list[ToolCall] = []
         for idx in range(len(parts)):
+            if idx not in parts:
+                raise ToolRequestError("Invalid tool index")
             part = parts[idx]
-            if not native:
-                part["arguments"] = json.loads(part["arguments"])
-            call = ToolCall.model_validate(part)
-            if call.name not in allowed or any(c.id == call.id for c in calls):
-                raise ProviderError("Unexpected tool request")
+            try:
+                if not native:
+                    part["arguments"] = json.loads(part["arguments"])
+                call = ToolCall.model_validate(part)
+            except (TypeError, ValueError, RecursionError):
+                raise ToolRequestError("Malformed tool request") from None
+            if call.name not in allowed:
+                raise ToolRequestError("Unsupported tool")
+            if any(c.id == call.id for c in calls):
+                raise ToolRequestError("Duplicate tool request")
             calls.append(call)
         for call in calls:
             yield call
         yield Finished("tool_calls", usage)
-    elif not emitted or reason == "tool_calls":
+    elif reason == "tool_calls":
+        raise ToolRequestError("Incomplete tool request")
+    elif not emitted:
         raise ProviderError("Empty provider response")
     else:
         yield Finished("length" if reason == "length" else "stop", usage)

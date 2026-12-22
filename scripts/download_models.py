@@ -19,6 +19,13 @@ VAD = (
 
 
 def source(name):
+    if name.startswith("mmarco/"):
+        return (
+            "https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1/resolve/1427fd652930e4ba29e8149678df786c240d8825/"
+            + name.split("/", 1)[1]
+        )
+    if name == "qwen3/tokenizer.json":
+        return "https://huggingface.co/Qwen/Qwen3-1.7B/resolve/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e/tokenizer.json"
     if name.startswith("multilingual-e5-small/"):
         return E5 + name.split("/", 1)[1]
     if name.startswith("hi-hinglish-swift/"):
@@ -68,10 +75,13 @@ def main():
     parser.add_argument(
         "--embeddings-only", action="store_true", help="Skip voice models"
     )
+    parser.add_argument("--workflow-only", action="store_true")
     args = parser.parse_args()
     files = json.loads(Path(__file__).with_name("model_hashes.json").read_text())
     downloaded = total = 0
     for name, expected in files.items():
+        if args.workflow_only and not name.startswith(("mmarco/", "qwen3/")):
+            continue
         if args.embeddings_only and not name.startswith("multilingual-e5-small/"):
             continue
         print(f"Checking {name}", flush=True)

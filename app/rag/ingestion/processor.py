@@ -2,6 +2,7 @@ import asyncio
 import csv
 import hashlib
 import json
+import os
 import re
 from typing import TypedDict
 from urllib.parse import urlsplit
@@ -10,6 +11,7 @@ import httpx
 from langgraph.graph import END, START, StateGraph
 from pebble import ProcessPool
 
+from ..corpus import corpus
 from ..services.structure import annotate
 from ..services.vectordb.store import Store
 from .catalog import Catalog
@@ -41,12 +43,19 @@ def manifest(path):
     return parents
 
 
+def parser_workers(args):
+    # Native OCR jobs can consume two threads each and retain a model per process.
+    cpus = os.cpu_count() or 1
+    return getattr(args, "parser_workers", None) or max(1, min(4, cpus // 2))
+
+
 async def acquire(selected, seeds, catalog, blobs, args, publish):
     db = catalog.db
+    workers = parser_workers(args)
     semaphore = asyncio.Semaphore(12)
     async with httpx.AsyncClient(timeout=20, headers={"User-Agent": AGENT}) as client:
         fetcher = Fetcher(client, blobs)
-        with ProcessPool(max_workers=2) as pool:
+        with ProcessPool(max_workers=workers) as pool:
 
             async def fetch(state):
                 if args.resume:
@@ -55,12 +64,12 @@ async def acquire(selected, seeds, catalog, blobs, args, publish):
                         (state["url"],),
                     ).fetchone()
                     if saved and (blobs / saved[2]).is_file():
-                        return dict(
-                            path=str(blobs / saved[2]),
-                            final=saved[0],
-                            mime=saved[1],
-                            digest=saved[2],
-                        )
+                        return {
+                            "path": str(blobs / saved[2]),
+                            "final": saved[0],
+                            "mime": saved[1],
+                            "digest": saved[2],
+                        }
                 source = state["url"]
                 match = re.fullmatch(
                     r"/file/d/([A-Za-z0-9_-]+)/view/?", urlsplit(source).path
@@ -76,13 +85,13 @@ async def acquire(selected, seeds, catalog, blobs, args, publish):
                     (state["url"], final, mime, digest),
                 )
                 db.commit()
-                return dict(path=path, final=final, mime=mime, digest=digest)
+                return {"path": path, "final": final, "mime": mime, "digest": digest}
 
             async def extract(state):
                 url = state["url"]
                 args_parse = (state["path"], state["final"], state["mime"])
                 try:
-                    if state["mime"] == "text/html":
+                    if state["mime"] == "text/html" and not corpus.curated:
                         title, blocks, links = await asyncio.to_thread(
                             parse, *args_parse
                         )
@@ -90,7 +99,7 @@ async def acquire(selected, seeds, catalog, blobs, args, publish):
                         title, blocks, links = await asyncio.wrap_future(
                             pool.schedule(parse_worker, args=args_parse, timeout=180)
                         )
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - recover parsed pages from any parser plugin failure
                     from .loaders.files import asset_reference
 
                     title, blocks, links = asset_reference(
@@ -124,15 +133,15 @@ async def acquire(selected, seeds, catalog, blobs, args, publish):
                             if (tuple(b["path"]), b["text"]) not in known
                         )
                         links.extend(newlinks)
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - retain source references on renderer failures
                         blocks.append(
-                            dict(
-                                kind="asset",
-                                path=[],
-                                text=state["final"],
-                                reference_only=True,
-                                fallback_reason=f"render: {type(exc).__name__}",
-                            )
+                            {
+                                "kind": "asset",
+                                "path": [],
+                                "text": state["final"],
+                                "reference_only": True,
+                                "fallback_reason": f"render: {type(exc).__name__}",
+                            }
                         )
                 for edge in links:
                     try:
@@ -152,7 +161,14 @@ async def acquire(selected, seeds, catalog, blobs, args, publish):
                 )
                 db.execute(
                     "INSERT OR REPLACE INTO extraction_versions VALUES(?,?)",
-                    (url, 0 if any(b.get("unresolved") for b in blocks) else 3),
+                    (
+                        url,
+                        0
+                        if any(b.get("unresolved") for b in blocks)
+                        else 6
+                        if corpus.structured
+                        else 4,
+                    ),
                 )
                 catalog.mark(url, "ready")
                 return {}
@@ -169,14 +185,14 @@ async def acquire(selected, seeds, catalog, blobs, args, publish):
                 if (
                     args.resume
                     and db.execute(
-                        "SELECT 1 FROM extracted JOIN extraction_versions USING(url) WHERE url=? AND version=3",
+                        "SELECT 1 FROM extracted JOIN extraction_versions USING(url) WHERE url=? AND version IN (3,4,6)",
                         (url,),
                     ).fetchone()
                 ):
                     return
                 try:
-                    await workflow.ainvoke(dict(url=url))
-                except Exception as exc:
+                    await workflow.ainvoke({"url": url})
+                except Exception as exc:  # noqa: BLE001 - isolate each URL and record its failure in the catalog
                     catalog.mark(
                         url,
                         "blocked" if isinstance(exc, PermissionError) else "failed",
@@ -187,6 +203,17 @@ async def acquire(selected, seeds, catalog, blobs, args, publish):
                 from itertools import islice
 
                 iterator = iter(urls)
+                if corpus.curated:
+                    # As each worker finishes, admit one URL. A slow PDF no longer
+                    # holds the next group of fetches behind a batch barrier.
+                    async def consume():
+                        for url in iterator:
+                            await process(url)
+
+                    async with asyncio.TaskGroup() as tasks:
+                        for _ in range(12 + workers):
+                            tasks.create_task(consume())
+                    return
                 while batch := list(islice(iterator, 24)):
                     await asyncio.gather(*(process(url) for url in batch))
                     if not getattr(args, "retry_transient", False):
@@ -205,6 +232,24 @@ async def acquire(selected, seeds, catalog, blobs, args, publish):
             elif args.limit is None:
                 direct = {r[0] for r in db.execute("SELECT url FROM direct")}
                 await drain(sorted(direct - seeds))
+                # A long crawl may outlive an outage. Retry temporary failures
+                # once, after the initial sweep, with fresh robots checks.
+                failed = set(retry_urls(db)).intersection(seeds | direct)
+                if failed:
+                    print(
+                        f"Recovery pass for {len(failed)} transient failures.",
+                        flush=True,
+                    )
+                    fetcher.unavailable.clear()
+                    await drain(sorted(failed))
+                    await drain(
+                        [
+                            u
+                            for (u,) in db.execute(
+                                "SELECT url FROM direct EXCEPT SELECT url FROM jobs"
+                            )
+                        ]
+                    )
 
 
 async def cached_vectors(db, embed, batch, model):
@@ -213,16 +258,16 @@ async def cached_vectors(db, embed, batch, model):
     keys = [
         hashlib.sha256((model + "\0" + p["text"]).encode()).hexdigest() for p in batch
     ]
-    cache = {}
-    inputs = {}
-    for key, point in zip(keys, batch):
-        row = db.execute(
-            "SELECT data FROM vectors WHERE cache_key=?", (key,)
-        ).fetchone()
-        if row:
-            cache[key] = array("f", row[0]).tolist()
-        else:
-            inputs[key] = point["text"]
+    cache = {
+        k: array("f", data).tolist()
+        for k, data in db.execute(
+            "SELECT cache_key,data FROM vectors WHERE cache_key IN (SELECT value FROM json_each(?))",
+            (json.dumps(keys),),
+        )
+    }
+    inputs = {
+        key: p["text"] for key, p in zip(keys, batch, strict=True) if key not in cache
+    }
     if inputs:
         encoded = await asyncio.to_thread(embed.encode, list(inputs.values()))
         for key, vector in zip(inputs, encoded, strict=True):
@@ -294,8 +339,24 @@ async def index(catalog, store, args, selected=None, embed=None, *, affected=Non
                             if r[k]
                         )
                     )
-            records = list(chunks(url, title, blocks, embed.tokenizer))
-            annotate(records)
+            from .publication import separate_assets
+
+            records = list(
+                chunks(
+                    url,
+                    title,
+                    list(separate_assets(blocks, url)) if corpus.curated else blocks,
+                    embed.tokenizer,
+                    target_tokens=144 if corpus.compact else 208,
+                    structured=corpus.structured,
+                )
+            )
+            if corpus.curated:
+                from .publication import prepare
+
+                prepare(records, embed.tokenizer)
+            else:
+                annotate(records)
             by_parent = {}
             for record in records:
                 by_parent.setdefault(record["parent_id"], []).extend(record["span_ids"])
@@ -341,7 +402,13 @@ async def index(catalog, store, args, selected=None, embed=None, *, affected=Non
                     references=refs,
                     embedding_model=MODEL,
                     parser_version=version[0] if version else 1,
-                    chunker_version=3,
+                    chunker_version=7
+                    if corpus.curated
+                    else 6
+                    if corpus.structured
+                    else 5
+                    if corpus.compact
+                    else 4,
                 )
                 points.append(record)
             serialized = json.dumps(records, ensure_ascii=False)
@@ -397,6 +464,8 @@ async def index(catalog, store, args, selected=None, embed=None, *, affected=Non
                 old = db.execute(
                     "SELECT data FROM evidence WHERE url=?", (alias,)
                 ).fetchone()
+                if corpus.curated and old:
+                    db.execute("DELETE FROM evidence WHERE url=?", (alias,))
                 if store and old and points:
                     ids = [
                         r["id"] for r in json.loads(old[0]) if r["source_url"] == alias
@@ -408,7 +477,7 @@ async def index(catalog, store, args, selected=None, embed=None, *, affected=Non
                         )
                         db.execute("DELETE FROM evidence WHERE url=?", (alias,))
                 catalog.mark(alias, "duplicate", detail=url)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - isolate each document and record publication failures
             catalog.mark(
                 url, "failed", detail=f"index: {type(exc).__name__}: {exc}"[:400]
             )
@@ -450,8 +519,11 @@ async def run(args):
     seeds = set(parents).union(*parents.values())
     selected = list(dict.fromkeys([*parents, *sorted(seeds)]))[: args.limit]
     catalog = Catalog(root / "catalog.sqlite")
-    store = None if args.dry_run else Store()
+    store = None
     try:
+        corpus.check_catalog(catalog.db, initialize=True)
+        if not args.dry_run:
+            store = Store()
         retry = getattr(args, "retry_transient", False)
         if retry:
             selected = retry_urls(catalog.db)
@@ -464,17 +536,29 @@ async def run(args):
         catalog.db.commit()
         from ..services.embed.local import Embedder
 
-        if store:
+        if store and not corpus.curated:
             await store.prepare()
-        embed = await asyncio.to_thread(Embedder)
+        # V7 never embeds until all parser processes have exited. Loading
+        # the model here would keep its RAM occupied throughout acquisition.
+        embed = None if corpus.curated else await asyncio.to_thread(Embedder)
 
         async def publish(batch):
+            if corpus.curated:
+                return
             await index(catalog, store, args, batch, embed)
 
         if not args.publish_only:
             await acquire(selected, seeds, catalog, blobs, args, publish)
         # Reconcile aliases and incoming links discovered in later batches.
-        if retry:
+        if corpus.curated:
+            from .publication import publish_curated
+
+            embed = await asyncio.to_thread(Embedder)
+            await index(catalog, None, args, embed=embed)
+            await publish_curated(
+                catalog, store, embed, root, getattr(args, "quality_cases", None)
+            )
+        elif retry:
             # Group across all sources for correct canonical/alias handling, but
             # only publish recovered documents and their linked targets.
             affected = set()
@@ -495,13 +579,13 @@ async def run(args):
             await publish(set(selected) if args.limit is not None else None)
         with args.manifest.open(encoding="utf-8-sig", newline="") as manifest_file:
             manifest_rows = [
-                dict(
-                    source_url=row["url"],
-                    canonical_url=canonical(row["url"]),
-                    parent=row["found_on"],
-                    category=row["category"],
-                    crawl_status=row["status"],
-                )
+                {
+                    "source_url": row["url"],
+                    "canonical_url": canonical(row["url"]),
+                    "parent": row["found_on"],
+                    "category": row["category"],
+                    "crawl_status": row["status"],
+                }
                 for row in csv.DictReader(manifest_file)
             ]
         report = catalog.report(seeds, root, manifest_rows)

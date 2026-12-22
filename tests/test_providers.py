@@ -87,6 +87,52 @@ async def test_sse(name):
         ]
 
 
+def usage_trailer(delta, reason="stop", index=0):
+    packet = {
+        "choices": [{"index": index, "finish_reason": reason, "delta": delta}],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 2},
+    }
+    return "data: " + json.dumps(packet) + "\n\ndata: [DONE]\n\n"
+
+
+@pytest.mark.parametrize("reason", ["stop", None])
+async def test_openrouter_repeated_final_choice(reason):
+    empty = {"role": "assistant", "content": ""}
+    raw = frame({"content": "Hi"}) + frame(empty, "stop") + usage_trailer(empty, reason)
+    async with client(lambda _: httpx.Response(200, text=raw), "openrouter") as p:
+        assert [e async for e in p.stream(Q)] == [
+            Text("Hi"),
+            Finished("stop", Usage(11, 2)),
+        ]
+
+
+async def test_openrouter_tool_usage_trailer():
+    call = {"index": 0, "id": "id1", "function": {"name": "lookup", "arguments": "{}"}}
+    raw = frame({"tool_calls": [call]}, "tool_calls") + usage_trailer({}, "tool_calls")
+    async with client(lambda _: httpx.Response(200, text=raw), "openrouter") as p:
+        assert [e async for e in p.stream(Q, tools=(TOOL,))] == [
+            ToolCall(id="id1", name="lookup", arguments={}),
+            Finished("tool_calls", Usage(11, 2)),
+        ]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        usage_trailer({"content": "private"}),
+        usage_trailer({"tool_calls": [{"index": 0}]}),
+        usage_trailer({}, "length"),
+        usage_trailer({}, index=1),
+        frame({}, "stop") + "data: [DONE]\n\n",
+    ],
+)
+async def test_openrouter_reject_output_after_finish(extra):
+    raw = frame({"content": "Hi"}, "stop") + extra
+    async with client(lambda _: httpx.Response(200, text=raw), "openrouter") as p:
+        with pytest.raises(ProviderError, match="Unexpected stream choice"):
+            _ = [e async for e in p.stream(Q)]
+
+
 async def test_ollama_and_summary():
     seen = []
 
@@ -213,6 +259,20 @@ async def test_retry():
         assert len(requests) == 2
 
 
+@pytest.mark.parametrize(
+    ("detail", "code"),
+    [
+        ("Provider HTTP 429", "provider_http_429"),
+        ("Provider HTTP 401 private", "provider_failed"),
+        ("Output token limit reached", "provider_output_limit"),
+        ("Unexpected stream choice", "provider_unexpected_choice"),
+        ("private", "provider_failed"),
+    ],
+)
+async def test_safe_diagnostics(detail, code):
+    assert ProviderError(detail).public_code == code
+
+
 async def test_secret_and_unauthorized():
     async with client(lambda _: httpx.Response(401, text="fake-test-key")) as p:
         with pytest.raises(ProviderError, match="^Provider HTTP 401$"):
@@ -329,3 +389,43 @@ async def test_reject_incomplete_summary():
         model = LLMSummarizer(provider, "test", 4096)
         with pytest.raises(ProviderError, match="Incomplete"):
             await model.summarize("previous", [], provider.counter, 600)
+
+
+async def test_structured_ollama_request_is_scoped():
+    schema = {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "turns": {"type": "array", "items": {"type": "integer"}},
+        },
+    }
+    requests = []
+
+    def send(req):
+        if req.url.path.endswith("/show"):
+            return httpx.Response(200, json={"capabilities": ["completion"]})
+        requests.append(json.loads(req.content))
+        return httpx.Response(
+            200, json={"message": {"content": '{"query":"q","turns":[]}'}, "done": True}
+        )
+
+    async with client(send, "ollama") as p:
+        assert [e async for e in p.stream_structured(Q, schema)][-1].reason == "stop"
+        assert [e async for e in p.stream(Q)][-1].reason == "stop"
+    assert (
+        requests[0]["format"] == schema and requests[0]["options"]["temperature"] == 0
+    )
+    assert "format" not in requests[1]
+
+
+async def test_openrouter_can_explicitly_disable_optional_reasoning():
+    def send(req):
+        body = json.loads(req.content)
+        assert body["reasoning"] == {"exclude": True, "effort": "none"}
+        return httpx.Response(200, text=complete())
+
+    async with client(
+        send, "openrouter", OPENROUTER_REASONING_EFFORT="none"
+    ) as provider:
+        parts = [item async for item in provider.stream(Q)]
+        assert isinstance(parts[-1], Finished)

@@ -1,17 +1,20 @@
 """Optional local context index. Only Qdrant can supply returned evidence."""
 
 import hashlib
+import heapq
 import json
 import os
 import sqlite3
 from contextlib import closing
+from itertools import batched
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from ...corpus import corpus
 from ..structure import fingerprint
 from .context import locations
 
-DEFAULT_INDEX = Path(__file__).resolve().parents[4] / "data/context.sqlite"
+DEFAULT_INDEX = corpus.directory / "context.sqlite"
 
 
 def edge_key(value):
@@ -32,11 +35,13 @@ def build(catalog, output=DEFAULT_INDEX):
     catalog = catalog.resolve()
     if output.resolve() == catalog:
         raise ValueError("Output must be separate from the ingestion catalog")
+    output.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=output.parent, delete=False) as f:
         temp = Path(f.name)
     try:
         with closing(readonly(catalog)) as src, closing(sqlite3.connect(temp)) as dst:
             src.execute("BEGIN")
+            corpus.check_catalog(src)
             src.execute("SELECT 1 FROM uploaded LIMIT 1").fetchone()
             before = stamp(catalog)
             uploaded = dict(src.execute("SELECT id,fingerprint FROM uploaded"))
@@ -128,10 +133,36 @@ def current(db, expected_count):
     return count == expected_count and stamp(Path(source)) == json.loads(version)
 
 
+class _WorstFirst:
+    """Evict the lowest cosine first. On ties retain the smaller point ID."""
+
+    __slots__ = ("item",)
+
+    def __init__(self, item):
+        self.item = item
+
+    def __lt__(self, other):
+        if self.item.score == other.item.score:
+            return self.item.id > other.item.id
+        return self.item.score < other.item.score
+
+
+def _related_points(db, relations):
+    # Read at most 64 vectors at a time and preserve posting order for small sections.
+    for batch in batched(relations, 64):
+        params = ",".join("?" for _ in batch)
+        rows = {
+            pid: (data, vector)
+            for pid, data, vector in db.execute(
+                f"SELECT id,meta,vector FROM points WHERE id IN ({params})", batch
+            )
+        }
+        for pid in batch:
+            yield pid, relations[pid], rows.get(pid)
+
+
 def candidates(path, expected_count, anchors, vector, context_size):
     """Read only posting lists for the anchor relationships, never the whole corpus."""
-    from dataclasses import replace
-
     import numpy as np
 
     from ..structure import SECTION_LIMIT
@@ -178,10 +209,11 @@ def candidates(path, expected_count, anchors, vector, context_size):
             # Preserve the remote candidate window for each relation separately.
             # A distant but relevant table row competes on cosine before distance.
             pools = {}
-            for pid, kinds in relations.items():
-                raw, data = db.execute(
-                    "SELECT meta,vector FROM points WHERE id=?", (pid,)
-                ).fetchone()
+            span_ids = set((m.get("span_ids") or [])[:64])
+            for pid, kinds, point in _related_points(db, relations):
+                if point is None:
+                    return None
+                raw, data = point
                 meta = json.loads(raw)
                 labels = []
                 if "section" in kinds:
@@ -189,9 +221,7 @@ def candidates(path, expected_count, anchors, vector, context_size):
                     if section_count <= SECTION_LIMIT and rel:
                         labels.append(("probe", rel))
                     elif section_count > SECTION_LIMIT:
-                        if set((m.get("span_ids") or [])[:64]).intersection(
-                            meta["span_ids"] or []
-                        ):
+                        if not span_ids.isdisjoint(meta["span_ids"] or []):
                             labels.append(("continuation", "continuation"))
                         parent = m.get("parent_id") or m.get("group_id")
                         if parent and parent in (meta["parent_id"], meta["group_id"]):
@@ -208,17 +238,22 @@ def candidates(path, expected_count, anchors, vector, context_size):
                     labels.append(("referrer", "referrer"))
                 if labels:
                     score = float(np.dot(query, np.frombuffer(data, dtype=np.float32)))
-                    part = Chunk(pid, "", score, meta)
                     for pool, relation in labels:
-                        pools.setdefault(pool, []).append(
-                            replace(part, relation=relation)
-                        )
+                        entries = pools.setdefault(pool, [])
+                        candidate = _WorstFirst(Chunk(pid, "", score, meta, relation))
+                        if pool == "probe":
+                            entries.append(candidate)
+                        elif len(entries) < context_size + 3:
+                            heapq.heappush(entries, candidate)
+                        else:
+                            heapq.heappushpop(entries, candidate)
             options = []
             for pool, items in pools.items():
                 if pool != "probe":
-                    items.sort(key=lambda c: (-c.score, c.id))
-                    items = items[: context_size + 3]
-                options.extend(item for item in items if compatible(anchor, item))
+                    items.sort(reverse=True)
+                options.extend(
+                    entry.item for entry in items if compatible(anchor, entry.item)
+                )
             support.append(options)
         return support
 

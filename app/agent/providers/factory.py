@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 
 import httpx
 
@@ -74,12 +75,31 @@ class HTTPProvider:
         self.slots = asyncio.Semaphore(config.LLM_CONCURRENCY)
         self.lock = asyncio.Lock()
         self.capabilities: set[str] | None = None
+        self.tokenizer = None
+        if self.native and self.model.startswith("qwen3:"):
+            from tokenizers import Tokenizer
+
+            path = Path(__file__).resolve().parents[3] / "models/qwen3/tokenizer.json"
+            if path.is_file():
+                self.tokenizer = Tokenizer.from_file(str(path))
         self.counter = Counter(
-            name=config.LLM_PROVIDER + "-wire-utf8", chat_template=self.count
+            name="qwen3-estimate"
+            if self.tokenizer
+            else config.LLM_PROVIDER + "-wire-utf8",
+            chat_template=self.count,
         )
 
     def count(self, rows: list[dict]) -> int:
         wire = messages_for([Message.model_validate(m) for m in rows], self.native)
+        return self._wire_count(wire)
+
+    def _wire_count(self, wire):
+        if self.tokenizer:
+            return (
+                len(self.tokenizer.encode(encode(wire), add_special_tokens=False).ids)
+                + 12 * len(wire)
+                + 32
+            )
         return len(encode(wire).encode()) + 8 * len(wire) + 8
 
     async def aclose(self) -> None:
@@ -124,10 +144,13 @@ class HTTPProvider:
             return options
         options = {"stream_options": {"include_usage": True}}
         if cfg.LLM_PROVIDER == "openrouter":
+            reasoning: dict = {"exclude": True}
+            if cfg.OPENROUTER_REASONING_EFFORT != "default":
+                reasoning["effort"] = cfg.OPENROUTER_REASONING_EFFORT
             options.update(
                 max_tokens=cfg.LLM_MAX_OUTPUT_TOKENS,
                 temperature=cfg.LLM_TEMPERATURE,
-                reasoning={"exclude": True},
+                reasoning=reasoning,
                 provider={"allow_fallbacks": False, "require_parameters": True},
             )
         else:
@@ -137,7 +160,10 @@ class HTTPProvider:
         return options
 
     async def _run(
-        self, messages: list[Message], tools: tuple[Tool, ...]
+        self,
+        messages: list[Message],
+        tools: tuple[Tool, ...],
+        schema: dict | None = None,
     ) -> AsyncGenerator[Event]:
         cfg = self.config
         wire = messages_for(messages, self.native)
@@ -145,9 +171,7 @@ class HTTPProvider:
         if tools:
             body["tools"] = tools_for(tools)
         if (
-            len(encode(wire).encode())
-            + 8 * len(wire)
-            + 8
+            self._wire_count(wire)
             + (len(encode(body["tools"]).encode()) if tools else 0)
             + cfg.LLM_MAX_OUTPUT_TOKENS
             > cfg.MEMORY_WINDOW
@@ -162,6 +186,12 @@ class HTTPProvider:
                             bool(tools) or any(m.tool_call for m in messages)
                         )
                     )
+                    if schema and self.native:
+                        body["format"] = schema
+                        body["options"].update(
+                            temperature=0,
+                            num_predict=min(cfg.LLM_MAX_OUTPUT_TOKENS, 192),
+                        )
                     async with self.client.stream(
                         "POST", self.url, json=body
                     ) as response:
@@ -190,11 +220,20 @@ class HTTPProvider:
                     delay = wait_seconds(None, attempt)
                 await asyncio.sleep(delay)
 
+    def stream_structured(
+        self, messages: list[Message], schema: dict
+    ) -> AsyncIterator[Event]:
+        return self.stream(messages, schema=schema)
+
     async def stream(
-        self, messages: list[Message], *, tools: tuple[Tool, ...] = ()
+        self,
+        messages: list[Message],
+        *,
+        tools: tuple[Tool, ...] = (),
+        schema: dict | None = None,
     ) -> AsyncIterator[Event]:
         deadline = asyncio.get_running_loop().time() + self.config.LLM_TIMEOUT_SECONDS
-        async with aclosing(self._run(messages, tools)) as events:
+        async with aclosing(self._run(messages, tools, schema)) as events:
             while True:
                 try:
                     async with asyncio.timeout_at(deadline):

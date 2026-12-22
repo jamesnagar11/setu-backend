@@ -120,3 +120,73 @@ def test_retry_selection_skips_permanent_errors(tmp_path):
         assert retry_urls(src.db) == ["dns", "interrupted", "rate"]
     finally:
         src.db.close()
+
+
+def test_index_batch_bound_and_score_ties():
+    import heapq
+    from contextlib import closing
+
+    from app.rag.services.retrieval import Chunk
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE points(id TEXT PRIMARY KEY, meta TEXT, vector BLOB)")
+        ids = [str(n) for n in reversed(range(140))]
+        db.executemany(
+            "INSERT INTO points VALUES(?, 'test', NULL)", ((key,) for key in ids)
+        )
+        statements = []
+        db.set_trace_callback(statements.append)
+        rows = list(index._related_points(db, dict.fromkeys(ids)))
+        assert [row[0] for row in rows] == ids and len(statements) == 3
+    hits = [Chunk(key, "", float(int(key) % 3), {}) for key in ids]
+    expected = sorted(hits, key=lambda hit: (-hit.score, hit.id))[:6]
+    heap = []
+    for hit in hits:
+        heapq.heappush(heap, index._WorstFirst(hit))
+        if len(heap) > 6:
+            heapq.heappop(heap)
+    assert [entry.item for entry in sorted(heap, reverse=True)] == expected
+
+
+@pytest.mark.asyncio
+async def test_verified_reuse_is_scoped_and_rejects_changed_records(
+    snapshot, monkeypatch
+):
+    from app.rag.services.retrieval import lexical
+    from app.rag.services.retrieval.retriever import verified_points
+
+    _, points = snapshot
+    client = AsyncMock()
+
+    def hydrate(records, count):
+        for rec in records:
+            rec.payload["search_role"] = "body"
+            rec.payload["projection"] = True
+
+    monkeypatch.setattr(lexical, "hydrate", hydrate)
+    monkeypatch.setattr(lexical, "usable_support", lambda groups, count: groups)
+    client.query_points.return_value = Mock(
+        points=[
+            Mock(id=p.id, payload=dict(p.payload), score=1.0 - i * 0.1)
+            for i, p in enumerate(points)
+        ]
+    )
+    encoder = Mock()
+    encoder.encode_query.return_value = points[0].vector
+    search = Retriever(client, encoder)
+    search.collection_count = search.index_count = 4
+    search.compact = True
+    with verified_points():
+        query, hits = await search.dense("fees", 1)
+        result = await search.expand(hits, query, 2)
+        assert [p.text for p in result[0].context] == ["3", "2"]
+        client.retrieve.assert_not_awaited()
+    client.retrieve.return_value = [points[2], points[3]]
+    assert await search.expand(hits, query, 2) == result
+    client.retrieve.assert_awaited_once()
+    with verified_points():
+        client.query_points.return_value.points[3].payload["content_hash"] = "new"
+        query, hits = await search.dense("fees", 1)
+        client.retrieve.return_value = [points[3]]
+        assert await search.expand(hits, query, 2) == result
+        assert client.retrieve.await_args.kwargs["ids"] == [points[3].id]

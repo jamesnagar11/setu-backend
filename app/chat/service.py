@@ -90,6 +90,49 @@ def _append(
     return message
 
 
+def validate_question(text: str, request_id: str) -> None:
+    if not text.strip() or not request_id.strip() or len(request_id) > 128:
+        raise AppError("Invalid question or request ID.")
+
+
+async def replay(
+    db: AsyncSession, chat_id: UUID, request_id: str, text: str
+) -> Turn | None:
+    existing = await turns.find(db, chat_id, request_id)
+    if existing:
+        original = await db.scalar(
+            select(Message.content).where(
+                Message.turn_id == existing.id, Message.role == Role.user
+            )
+        )
+        if original != text:
+            raise ConflictError("Request ID already used for another question.")
+    return existing
+
+
+async def claim_request(
+    db: AsyncSession,
+    user_id: int,
+    chat_id: UUID,
+    session_id: UUID,
+    request_id: str,
+    text: str,
+) -> tuple[Turn, int | None]:
+    """PostgreSQL workflow only. Commit the turn with its history boundary."""
+    validate_question(text, request_id)
+    accepted = await turns.claim_postgres(
+        db, user_id, chat_id, session_id, request_id, text
+    )
+    if accepted is not None:
+        return accepted
+    await chats.owned(db, user_id, chat_id, lock=True)
+    await turns.session_for_chat(db, chat_id, session_id)
+    existing = await replay(db, chat_id, request_id, text)
+    if existing:
+        return existing, None
+    raise ConflictError("Session ended.")
+
+
 async def accept_turn(
     db: AsyncSession,
     user_id: int,
@@ -99,25 +142,20 @@ async def accept_turn(
     text: str,
     *,
     system_prompt: str | None = None,
+    claim: bool = False,
 ) -> tuple[Turn, bool]:
     """Only a newly accepted turn should start generation."""
-    if not text.strip() or not request_id.strip() or len(request_id) > 128:
-        raise AppError("Invalid question or request ID.")
+    validate_question(text, request_id)
     async with write(db, user_id, chat_id) as chat:
         session = await turns.session_for_chat(db, chat_id, session_id)
-        existing = await turns.find(db, chat_id, request_id)
+        existing = await replay(db, chat_id, request_id, text)
         if existing:
-            original = await db.scalar(
-                select(Message.content).where(
-                    Message.turn_id == existing.id, Message.role == Role.user
-                )
-            )
-            if original != text:
-                raise ConflictError("Request ID already used for another question.")
             return existing, False
         if session.ended_at:
             raise ConflictError("Session ended.")
         turn = Turn(session_id=session_id, chat_id=chat_id, request_id=request_id)
+        if claim:
+            turn.status = TurnStatus.running
         db.add(turn)
         await db.flush()
         if system_prompt:
@@ -196,6 +234,8 @@ async def finish_turn(
     status: TurnStatus,
     answer: str = "",
     sources: tuple[Source, ...] = (),
+    *,
+    workflow_context: dict | None = None,
 ) -> bool:
     """First terminal transition wins, including concurrent stop and completion."""
     if status not in (TurnStatus.completed, TurnStatus.interrupted, TurnStatus.failed):
@@ -214,6 +254,7 @@ async def finish_turn(
                 Citation(position=i, **source.model_dump(mode="json"))
                 for i, source in enumerate(sources)
             ]
+        turn.workflow_context = workflow_context
         turn.status = status
         turn.finished_at = now()
     return True

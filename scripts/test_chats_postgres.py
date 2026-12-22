@@ -5,6 +5,7 @@ import secrets
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,7 +15,9 @@ def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
 
 
-def main():
+@contextmanager
+def disposable_postgres():
+    """Provide an isolated loopback database server for one test run."""
     password = secrets.token_hex(20)
     container = docker(
         "run",
@@ -50,12 +53,17 @@ def main():
         else:
             raise RuntimeError("PostgreSQL failed to start")
         port = docker("port", container, "5432/tcp").split(":")[-1]
+        yield container, f"postgresql+asyncpg://postgres:{password}@127.0.0.1:{port}"
+    finally:
+        docker("stop", container)
+
+
+def main():
+    with disposable_postgres() as (container, server):
         for database in ("fresh", "legacy"):
             print(f"Checking {database} database", flush=True)
             docker("exec", container, "createdb", "-U", "postgres", database)
-            url = (
-                f"postgresql+asyncpg://postgres:{password}@127.0.0.1:{port}/{database}"
-            )
+            url = f"{server}/{database}"
             env = dict(
                 os.environ,
                 DATABASE_URL=url,
@@ -106,11 +114,10 @@ asyncio.run(setup())""",
                 "pytest",
                 "tests/test_chat.py",
                 "tests/test_memory.py",
+                "tests/test_workflow.py",
                 "-q",
                 "--tb=short",
             )
-    finally:
-        docker("stop", container)
 
 
 if __name__ == "__main__":

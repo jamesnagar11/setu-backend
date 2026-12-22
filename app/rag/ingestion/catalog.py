@@ -124,6 +124,21 @@ class Catalog:
                 "SELECT CASE WHEN detail LIKE 'index:%' THEN 'index' WHEN status='blocked' THEN 'blocked' ELSE 'acquisition' END,count(*) FROM jobs WHERE status IN ('failed','blocked') GROUP BY 1"
             )
         )
+        report["linked_gaps"] = [
+            {
+                "url": url,
+                "label": label,
+                "referring_pages": parents,
+                "status": status,
+                "reason": detail,
+            }
+            for url, label, parents, status, detail in self.db.execute("""
+                SELECT j.url, MAX(NULLIF(e.label,'')), COUNT(DISTINCT e.parent), j.status, j.detail
+                FROM jobs j JOIN edges e ON e.target=j.url
+                WHERE j.status IN ('failed','blocked','partial','reference-only')
+                GROUP BY j.url ORDER BY 3 DESC,j.url
+            """)
+        ]
         report["rule_counts"] = dict(rules)
         report["quality_flags"] = dict(quality)
         import tempfile

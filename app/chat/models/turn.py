@@ -3,6 +3,7 @@ from enum import StrEnum
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    JSON,
     DateTime,
     Enum,
     ForeignKeyConstraint,
@@ -46,4 +47,5 @@ class Turn(Base):
         default=TurnStatus.pending,
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    workflow_context: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

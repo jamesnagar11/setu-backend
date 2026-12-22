@@ -1,6 +1,8 @@
+from dataclasses import dataclass
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat.models import Message, Role
 from app.chat.repositories.chats import owned
@@ -9,9 +11,18 @@ from app.db.session import AsyncSessionLocal
 
 from .context.budget import DEFAULT_BUDGET, DEFAULT_COUNTER, Budget, Counter
 from .context.builder import Context, build
-from .context.history import load
+from .context.history import Exchange, load, prior
 from .summaries.repository import latest
 from .summaries.service import Preview, Summaries, Summarizer
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    question: str
+    recent: list[Exchange]
+    summary: str
+    version: int | None
+    after: int
 
 
 class MemoryService:
@@ -36,7 +47,35 @@ class MemoryService:
         current_turn_id: UUID | None = None,
         evidence: tuple[str, ...] = (),
     ) -> Context:
-        """Supply either an unsaved question or the id of an accepted request."""
+        snapshot = await self.snapshot(
+            user_id, chat_id, question=question, current_turn_id=current_turn_id
+        )
+        return self.compose(snapshot, system=system, evidence=evidence)
+
+    async def accepted_snapshot(
+        self, db: AsyncSession, chat_id: UUID, before: int, question: str
+    ) -> Snapshot:
+        """Only called inside an already authorized, locked turn claim."""
+        if before == 1:
+            return Snapshot(question, [], "", None, 0)
+        summary, recent = await prior(db, chat_id, before, self.budget.recent + 1)
+        return Snapshot(
+            question,
+            recent,
+            summary.content if summary else "",
+            summary.version if summary else None,
+            summary.through_seq if summary else 0,
+        )
+
+    async def snapshot(
+        self,
+        user_id: int,
+        chat_id: UUID,
+        *,
+        question: str | None = None,
+        current_turn_id: UUID | None = None,
+    ) -> Snapshot:
+        """Read once so retrieval and generation see the same history."""
         if (question is None) == (current_turn_id is None):
             raise ValueError("Provide exactly one question or turn ID")
         async with self.sessions() as db:
@@ -58,12 +97,24 @@ class MemoryService:
             recent = await load(
                 db, chat_id, after=after, before=before, limit=self.budget.recent + 1
             )
+        return Snapshot(
+            question or "",
+            recent,
+            summary.content if summary else "",
+            summary.version if summary else None,
+            after,
+        )
+
+    def compose(
+        self, snapshot: Snapshot, *, system: str, evidence: tuple[str, ...] = ()
+    ) -> Context:
+        recent, after = snapshot.recent, snapshot.after
         result = build(
             system=system,
-            question=question or "",
+            question=snapshot.question,
             recent=recent[: self.budget.recent],
-            summary=summary.content if summary else "",
-            version=summary.version if summary else None,
+            summary=snapshot.summary,
+            version=snapshot.version,
             evidence=evidence,
             budget=self.budget,
             counter=self.counter,

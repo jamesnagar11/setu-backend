@@ -1,0 +1,19 @@
+technical-staff-1	FACT	Adarsh Kumar Behera|Technical Officer	Which technical staff member is a technical officer?	तकनीकी अधिकारी के पद पर कौन हैं?	technical officer ka naam yaad nahi bata sakte ho
+people-academics	FACT	Himadri Nayak|Associate Dean	Who is associate dean for academic affairs?	अकादमिक मामलों के एसोसिएट डीन कौन हैं?	academic affairs ka associate dean kaun hai
+eminent-visitor	FACT	Droupadi Murmu|Visitor	Who is the institute's ex officio visitor?	संस्थान के पदेन विजिटर का नाम क्या है?	ex officio visitor kaun hain yahan
+sponsored-project	FACT	18.77|Abhinav Gautam	Who investigated ratcheting in rail steel and what was the grant?	रेल स्टील की रैचेटिंग परियोजना के शोधकर्ता और अनुदान बताएं	rail steel ratcheting project pe kisne kaam kiya aur grant kitni thi
+charge-cc	FACT	Sanjiv Kumar|ccoffice	Who is the Computer Centre network assistant? >> His email please	कंप्यूटर सेंटर का नेटवर्क सहायक कौन है? >> उनका ईमेल?	Computer centre mein network assistant kaun hai >> unki email kya hai
+appellate-authority	FACT	Sanjay Kumar|cpio	Who is the CPIO? >> What's their email address?	आरटीआई के सीपीआईओ कौन हैं? >> उनकी ईमेल बताओ	RTI mein CPIO kaun hai >> unka email id
+cse-fdp-stc	TIME	UAVs|17th May	When did the workshop on UAVs in agriculture end?	कृषि में यूएवी की कार्यशाला कब खत्म हुई?	agriculture mein UAV workshop ki last date kya thi
+book-edited-book	FACT	9780128222263	ISBN of Trends in Deep Learning Methodologies paperback?	ट्रेंड्स इन डीप लर्निंग मेथडोलॉजीज पुस्तक का आईएसबीएन बताएं	Deep Learning Methodologies wali paperback ka ISBN chahiye
+patent-copyright-0	FACT	202031023859	What was the application number for the handheld x-ray infection detection patent?	एक्स रे से संक्रमण पता करने वाले हैंडहेल्ड उपकरण का पेटेंट आवेदन नंबर क्या था?	X-rays se infection detect karne wale handheld device ka patent application number
+basic-science-and-humanities	FACT	communication|management	Which skills does Basic Science and Humanities say are essential beyond technical courses?	बेसिक साइंस और ह्यूमैनिटीज में तकनीकी पढ़ाई के अलावा कौन से कौशल जरूरी हैं?	Basic science humanities ke mutabik technical courses ke alawa kya skills chahiye
+director-0	TIME	June 17, 2025	Who heads the institute? >> When did the director assume charge?	निदेशक ने किस तारीख को पदभार ग्रहण किया?	Director ne charge kab liya tha
+btech-admission	LIST	Mathematics|Automation	Undergraduate engineering options besides CSE and ECE?	बीटेक में सीएसई और ईसीई के अलावा कौन सी शाखाएं हैं?	BTech mein CSE aur ECE chhod ke kya options hain
+Refund_Rules.pdf	PROCEDURE	original method|credit card	I donated by credit card. How will a refund reach me?	क्रेडिट कार्ड से दिए दान की वापसी कैसे होती है?	credit card se donation diya tha refund kis mode mein aayega
+About_Logo.pdf	FACT	silk|weaving	Why does the logo lettering resemble weaving?	लोगो के अक्षरों और रेशम की बुनाई का क्या संबंध है?	college ke logo mein weaving pattern kyun hai
+JRF_Sandeep.pdf	FACT	MeitY|C2S	Who sponsored the chip to startup walk-in for project assistants?	चिप टू स्टार्टअप परियोजना सहायक साक्षात्कार का प्रायोजक कौन था?	Chip to startup walk in interview ka sponsor kaun tha
+JRA_Prakash.pdf	FACT	DivyaSampark|Harvesting	Which project was the DivyaSampark walk-in for?	दिव्यसंपर्क के वॉक इन में किस परियोजना के लिए नियुक्ति थी?	DivyaSampark walk in wali project associate post kis project par thi
+-	FACT	-	When is the ZZQ98411 exam?	ZZQ98411 की परीक्षा कब है?	ZZQ98411 exam date batao
+-	FACT	-	Which hostel has room ABC97651?	ABC97651 किस छात्रावास का कमरा है?	ABC97651 room kaunsa hostel hai
+-	FACT	-	What is the campus policy on time travel permits?	समय यात्रा परमिट के नियम क्या हैं?	time travel permit kaise milega college se

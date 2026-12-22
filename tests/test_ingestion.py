@@ -1,3 +1,5 @@
+import pytest
+
 from app.rag.ingestion.chunkings.rules import chunks
 from app.rag.ingestion.loaders.html import extract_html
 
@@ -50,6 +52,7 @@ def test_heading_paths_and_size():
 
 def test_docx_sections_and_table(tmp_path):
     from docx import Document
+
     from app.rag.ingestion.loaders.files import parse
 
     doc = Document()
@@ -91,7 +94,9 @@ def test_canonical_keeps_identity():
 
 def test_redirect_and_original(tmp_path):
     import asyncio
+
     import httpx
+
     from app.rag.ingestion.fetch import Fetcher
 
     async def scenario():
@@ -104,7 +109,7 @@ def test_redirect_and_original(tmp_path):
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
             fetcher = Fetcher(client, tmp_path)
-            path, url, _, digest = await fetcher.fetch("https://1.1.1.1/start")
+            _path, url, _, digest = await fetcher.fetch("https://1.1.1.1/start")
             assert url.endswith("/data")
             assert (tmp_path / digest).read_bytes() == b"campus"
 
@@ -125,13 +130,22 @@ def test_only_acknowledged_points_are_skipped_on_resume(tmp_path):
     catalog.db.close()
 
 
-def test_pipeline_preview_resume_with_mixed_outcomes(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("profile", "version"), [("compact-v5", 5), ("structured-v6", 6)]
+)
+def test_pipeline_preview_resume_with_mixed_outcomes(
+    tmp_path, monkeypatch, profile, version
+):
     import asyncio
     import hashlib
     import json
     from types import SimpleNamespace
+
+    from app.rag.corpus import Corpus
     from app.rag.ingestion import processor
     from app.rag.services.embed import local
+
+    monkeypatch.setattr(processor, "corpus", Corpus(SETU_CORPUS=profile))
 
     class FakeEmbedder:
         tokenizer = Words()
@@ -167,6 +181,19 @@ def test_pipeline_preview_resume_with_mixed_outcomes(tmp_path, monkeypatch):
     assert report["summary"] == {"indexed": 1, "blocked": 1}
     assert asyncio.run(processor.run(args)) == 1
     assert visits.count("https://example.org/admission") == 1
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(args.output / "preview/catalog.sqlite")) as db:
+        rows = json.loads(db.execute("SELECT data FROM evidence").fetchone()[0])
+        assert rows and all(r["chunker_version"] == version for r in rows)
+        if version == 6:
+            assert all(
+                r["source_scope"] == "external" and r["parser_version"] == 6
+                for r in rows
+            )
+            assert any(r["search_role"] == "body" for r in rows)
+        processor.corpus.check_catalog(db)
 
 
 def test_unsupported_binary_keeps_its_source_identity(tmp_path):
@@ -181,6 +208,7 @@ def test_unsupported_binary_keeps_its_source_identity(tmp_path):
 
 def test_pdf_cells_survive_absent_table_grid(tmp_path, monkeypatch):
     import pdfplumber
+
     from app.rag.ingestion.loaders.files import parse
 
     stream = b"10 10 m 50 10 l S BT /F1 12 Tf 40 700 Td (Library hours) Tj 0 -16 Td (Weekends 10 am) Tj ET"
@@ -219,8 +247,10 @@ def test_pdf_cells_survive_absent_table_grid(tmp_path, monkeypatch):
 
 
 def test_unlabeled_table_is_scheduled_for_publication(tmp_path, monkeypatch):
-    import asyncio, json
+    import asyncio
+    import json
     from types import SimpleNamespace
+
     from app.rag.ingestion.catalog import Catalog
     from app.rag.ingestion.processor import index
     from app.rag.services.embed import local
@@ -263,7 +293,7 @@ def test_inventory_reconciles_omitted_region(monkeypatch):
     original = rules._groups
     monkeypatch.setattr(rules, "_groups", lambda spans: original(spans[:-1]))
     blocks = [
-        dict(kind="prose", text=t, path=["Policy"])
+        {"kind": "prose", "text": t, "path": ["Policy"]}
         for t in ("Eligibility", "Exception")
     ]
     records = list(rules.chunks("url", "Title", blocks, Words()))
@@ -285,7 +315,9 @@ def test_sibling_panels_and_figure_keep_source_context():
 
 def test_mixed_scan_and_native_text_remain_searchable(monkeypatch):
     from types import SimpleNamespace
+
     from PIL import Image
+
     from app.rag.ingestion.loaders import layout
 
     box = SimpleNamespace(x0=0, y0=80, x1=20, y1=95, get_text=lambda: "Native")
@@ -299,10 +331,10 @@ def test_mixed_scan_and_native_text_remain_searchable(monkeypatch):
         layout=None,
         height=100,
         width=100,
-        images=[dict(x0=40, top=40, x1=90, bottom=90)],
+        images=[{"x0": 40, "top": 40, "x1": 90, "bottom": 90}],
         crop=lambda *a, **kw: crop,
-        extract_words=lambda: [],
-        find_tables=lambda: [],
+        extract_words=list,
+        find_tables=list,
     )
     result = SimpleNamespace(
         txts=["Scanned insert"], boxes=[[(0, 0), (45, 0), (45, 10), (0, 10)]]
@@ -328,7 +360,7 @@ def test_mixed_scan_and_native_text_remain_searchable(monkeypatch):
 def test_continuations_reconstruct_exact_input():
     body = ("Eligibility and conditions.  " * 1300) + "End."
     records = list(
-        chunks("url", "Notice", [dict(kind="prose", text=body, path=[])], Words())
+        chunks("url", "Notice", [{"kind": "prose", "text": body, "path": []}], Words())
     )
     ranges = [(l["start"], l["end"]) for r in records for l in r["locators"]]
     assert "".join(body[a:b] for a, b in ranges) == body
@@ -336,8 +368,10 @@ def test_continuations_reconstruct_exact_input():
 
 
 def test_interrupted_upload_reuses_vectors_and_point_ids(tmp_path, monkeypatch):
-    import asyncio, json
+    import asyncio
+    import json
     from types import SimpleNamespace
+
     from app.rag.ingestion.catalog import Catalog
     from app.rag.ingestion.processor import index
     from app.rag.services.embed import local
@@ -345,7 +379,7 @@ def test_interrupted_upload_reuses_vectors_and_point_ids(tmp_path, monkeypatch):
     url = "https://example.org/notice"
     catalog = Catalog(tmp_path / "catalog")
     blocks = [
-        dict(kind="prose", text=f"Contact office {i}", path=[f"Section {i}"])
+        {"kind": "prose", "text": f"Contact office {i}", "path": [f"Section {i}"]}
         for i in range(35)
     ]
     catalog.db.execute(
@@ -387,6 +421,7 @@ def test_interrupted_upload_reuses_vectors_and_point_ids(tmp_path, monkeypatch):
 
 def test_distinct_pdf_columns_use_different_parents(monkeypatch):
     from types import SimpleNamespace
+
     from app.rag.ingestion.loaders import layout
 
     def box(x, text):
@@ -402,16 +437,17 @@ def test_distinct_pdf_columns_use_different_parents(monkeypatch):
         height=100,
         width=300,
         images=[],
-        extract_words=lambda: [],
-        find_tables=lambda: [],
+        extract_words=list,
+        find_tables=list,
     )
     records = list(chunks("url", "News", layout.page_blocks(page, 1, None), Words()))
     assert len({r["parent_id"] for r in records}) == 2
 
 
 def test_partial_pdf_parser_failure_preserves_other_page(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from contextlib import nullcontext
+    from types import SimpleNamespace
+
     from app.rag.ingestion.loaders import layout
 
     pages = [
@@ -429,9 +465,49 @@ def test_partial_pdf_parser_failure_preserves_other_page(tmp_path, monkeypatch):
     def parse(page, number, reader):
         if number == 2:
             raise ValueError("bad layout")
-        return [dict(kind="prose", path=[], text="First page")]
+        return [{"kind": "prose", "path": [], "text": "First page"}]
 
     monkeypatch.setattr(layout, "page_blocks", parse)
     blocks = layout.layout_pdf(tmp_path / "sample.pdf", None)
     assert [b["text"] for b in blocks] == ["First page", "Recovered raw paragraph"]
     assert blocks[1]["fallback_reason"].startswith("page extraction")
+
+
+def test_compact_corpus_isolates_upload_receipts_and_indexes(tmp_path):
+    from contextlib import closing
+
+    import pytest
+
+    from app.rag.corpus import Corpus
+    from app.rag.ingestion.catalog import Catalog
+
+    old = Corpus(SETU_CORPUS="default")
+    new = Corpus(SETU_CORPUS="compact-v5")
+    assert old.directory != new.directory and old.collection != new.collection
+    with closing(Catalog(tmp_path / "legacy.sqlite").db) as db:
+        db.execute("INSERT INTO uploaded VALUES('one','digest')")
+        old.check_catalog(db)
+        with pytest.raises(ValueError):
+            new.check_catalog(db, initialize=True)
+        assert db.execute("SELECT * FROM uploaded").fetchone() == ("one", "digest")
+    with closing(Catalog(tmp_path / "compact.sqlite").db) as db:
+        new.check_catalog(db, initialize=True)
+        new.check_catalog(db)
+        with pytest.raises(ValueError):
+            old.check_catalog(db, initialize=True)
+
+
+def test_compact_targets_keep_long_rows_and_exact_prose():
+    row = "charge " * 188
+    text = "Term details. " * 180
+    blocks = [
+        {"path": ["Schedule"], "kind": "table", "text": row, "group": "fees"},
+        {"path": ["Schedule"], "kind": "prose", "text": text},
+    ]
+    result = list(chunks("test", "Example", blocks, Words(), target_tokens=144))
+    assert result[0]["original_text"] == row
+    assert len(result) > 3
+    assert "".join(p["original_text"] for p in result[1:]) == text
+    assert all(len(p["text"].split()) <= 144 for p in result[1:])
+    assert len({p["section_id"] for p in result}) == 1
+    assert len({p["parent_id"] for p in result}) == 2

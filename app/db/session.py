@@ -2,10 +2,13 @@ import logging
 import socket
 import ssl
 from collections.abc import AsyncIterator
-from typing import Any
+from time import monotonic
+from typing import Any, cast
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 import dns.resolver
+from sqlalchemy import Table, event
+from sqlalchemy.exc import DisconnectionError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import settings
@@ -63,9 +66,7 @@ def _prepare_async_database_config(raw_url: str) -> tuple[str, dict[str, Any]]:
             connect_args["ssl"] = ssl.create_default_context()
 
         clean_query = urlencode(query_params, doseq=True)
-        normalized_url = urlunparse(
-            parsed._replace(scheme=scheme, query=clean_query)
-        )
+        normalized_url = urlunparse(parsed._replace(scheme=scheme, query=clean_query))
         return normalized_url, connect_args
 
     return raw_url, connect_args
@@ -75,7 +76,7 @@ database_url, connect_args = _prepare_async_database_config(settings.DATABASE_UR
 
 engine_kwargs: dict[str, Any] = {
     "echo": settings.DB_ECHO,
-    "pool_pre_ping": True,
+    "pool_pre_ping": not database_url.startswith("postgresql+asyncpg:"),
     "hide_parameters": True,
     "connect_args": connect_args,
 }
@@ -85,6 +86,39 @@ if not database_url.startswith("sqlite"):
     engine_kwargs["max_overflow"] = 10
 
 engine = create_async_engine(database_url, **engine_kwargs)
+
+
+def ping_postgres(connection, record, proxy):
+    """One unprepared, implicit statement. No transaction state survives checkout."""
+    import asyncpg
+
+    driver = connection.driver_connection
+    if driver.is_closed():
+        raise DisconnectionError("Closed PostgreSQL connection")
+    # A successful reset just proved liveness. Avoid another round trip on
+    # hot connections, but always check an idle or unrecognized connection.
+    if monotonic() - record.info.get("checked_in", float("-inf")) < 5:
+        return
+    try:
+        connection.run_async(lambda driver: driver.execute("SELECT 1", timeout=5))
+    except (
+        asyncpg.PostgresConnectionError,
+        asyncpg.InterfaceError,
+        asyncpg.CannotConnectNowError,
+        OSError,
+    ) as exc:
+        raise DisconnectionError("Stale PostgreSQL connection") from exc
+
+
+if database_url.startswith("postgresql+asyncpg:"):
+    event.listen(engine.sync_engine, "checkout", ping_postgres)
+
+    @event.listens_for(engine.sync_engine, "checkin")
+    def remember_checkin(connection, record):
+        if connection is not None:
+            record.info["checked_in"] = monotonic()
+
+
 AsyncSessionLocal = async_sessionmaker(
     engine,
     class_=AsyncSession,
@@ -107,7 +141,7 @@ async def init_db() -> None:
     from app.auth.models import User
 
     async with engine.begin() as conn:
-        await conn.run_sync(User.__table__.create, checkfirst=True)
+        await conn.run_sync(cast(Table, User.__table__).create, checkfirst=True)
 
 
 async def close_db() -> None:

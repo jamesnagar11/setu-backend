@@ -1,4 +1,4 @@
-"""Manual inspection of the campus retriever. Run from the backend root."""
+"""Inspect raw dense cosine scores. For workflow support scores use hybrid_check.py."""
 
 import argparse
 import asyncio
@@ -61,6 +61,11 @@ async def main():
             return
     if not args.query and not args.interactive:
         parser.error("provide a question")
+    if not args.json:
+        print(
+            "Raw cosine only. Use scripts/hybrid_check.py for workflow evidence and support scores.",
+            file=sys.stderr,
+        )
     filters = Filters(**{f.name: getattr(args, f.name) for f in fields(Filters)})
     async with Retriever.open(local_context=not args.remote_only) as service:
         query = args.query
@@ -104,7 +109,7 @@ def show_results(hits, as_json):
 
 
 if __name__ == "__main__":
-    if sys.stdout.encoding.lower() != "utf-8":
+    if hasattr(sys.stdout, "reconfigure") and sys.stdout.encoding.lower() != "utf-8":
         sys.stdout.reconfigure(encoding="utf-8")
     try:
         asyncio.run(main())

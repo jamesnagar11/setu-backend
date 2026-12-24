@@ -13,6 +13,19 @@ REF = {
     "required": ["source"],
     "additionalProperties": False,
 }
+PAST_CITATIONS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "limit": {"type": "integer", "minimum": 1, "maximum": 5},
+        "query": {"type": "string", "maxLength": 200},
+    },
+    "additionalProperties": False,
+}
+PAST_CITATIONS_TOOL = Tool(
+    name="get_past_citations",
+    description="Look up citations and indexed passage text used in earlier answers of this chat.",
+    parameters=PAST_CITATIONS_SCHEMA,
+)
 TOOLS = (
     Tool(
         name="get_current_datetime",
@@ -29,6 +42,7 @@ TOOLS = (
         description="List attachment references already associated with a numbered source",
         parameters=REF,
     ),
+    PAST_CITATIONS_TOOL,
 )
 
 

@@ -1350,3 +1350,182 @@ async def test_procedural_reply_only_shows_verified_contact_and_link(
     rows = await read(sessions, request_data)
     assert "desk@example.org" in rows[-1].content and "invented" not in rows[-1].content
     assert rows[-1].citations == list(result.sources)
+
+
+async def test_session_memory_passed_without_query_rewrite_and_chat_reply(
+    sessions, request_data
+):
+    model, search = Model(), Search()
+    workflow = Workflow(MemoryService(sessions), model, search)
+    model.parts = ["CHAT: Nice to meet you, James! How can I help you today?"]
+    first = await workflow.run(
+        replace(request_data, question="I am James"), discard
+    )
+    assert first.kind == "finished" and first.sources == ()
+
+    model.parts = ["CHAT: Your name is James. [1]"]
+    second_q = "what's my name ?"
+    second = await workflow.run(
+        replace(request_data, request_id=uuid4().hex, question=second_q), discard
+    )
+    assert second.kind == "finished" and second.sources == ()
+    # Query rewriting stayed decoupled from session memory.
+    assert search.queries[-1] == second_q
+    envelope = json.loads(model.messages[-1][-1].content)
+    assert envelope["interpretation"] is None
+    # Recent user turn WAS passed to the LLM within MEMORY_HISTORY_BUDGET.
+    assert any("I am James" in m.content for m in model.messages[-1][:-1])
+    rows = await read(sessions, request_data)
+    assert rows[-1].content == "Your name is James."
+    assert rows[-1].citations == []
+    # CHAT: replies with a question mark must not open clarification state.
+    async with sessions() as db:
+        from sqlalchemy import select
+        from app.chat.models import Turn
+
+        turns = (
+            await db.scalars(
+                select(Turn)
+                .where(Turn.chat_id == request_data.chat_id)
+                .order_by(Turn.created_at)
+            )
+        ).all()
+        assert turns[0].workflow_context.get("clarification") is False
+
+
+@pytest.mark.parametrize(
+    "unsafe_reply",
+    [
+        "CHAT: Email me at fake@iiitbh.ac.in",
+        "CHAT: Visit https://example.com for details",
+        "CHAT: Check iiitbh.ac.in directly",
+        "CHAT: UNKNOWN: nested control marker",
+    ],
+)
+async def test_chat_reply_rejects_unsafe_content(sessions, request_data, unsafe_reply):
+    model, search = Model(), Search()
+    workflow = Workflow(MemoryService(sessions), model, search)
+    model.parts = [unsafe_reply]
+    result = await workflow.run(request_data, discard)
+    assert result.kind == "finished" and result.sources == ()
+    rows = await read(sessions, request_data)
+    assert rows[-1].content == "I couldn't verify that from the available campus records."
+
+
+async def test_past_tool_messages_stripped_and_past_citations_tool(
+    sessions, request_data, monkeypatch
+):
+    from app.agent.providers import ToolCall
+    from app.agent.tools import citations as citations_mod
+    from app.workflow.intent import Decision, Intent
+
+    class OtherIntent:
+        async def classify(self, question, history):
+            return Decision(intent=Intent.OTHER)
+
+    class PastCitationCaller:
+        async def stream(self, messages, *, tools):
+            if any(m.role == "tool" for m in messages):
+                # Ensure the tool result carried both citation metadata and text.
+                tool_msg = next(m for m in messages if m.role == "tool")
+                assert tool_msg.result["citations"][0]["chunk_id"] == ANCHOR.id
+                assert tool_msg.result["citations"][0]["text"] == ANCHOR.text
+                yield Text("CHAT: Earlier we checked hostel fee details.")
+                yield Finished("stop")
+                return
+            assert "get_past_citations" in {t.name for t in tools}
+            yield ToolCall(
+                id="past-1",
+                name="get_past_citations",
+                arguments={"limit": 3, "query": "hostel"},
+            )
+            yield Finished("tool_calls")
+
+    monkeypatch.setattr(
+        "app.workflow.nodes.agent.chunk_texts",
+        lambda ids: {cid: ANCHOR.text for cid in ids if cid == ANCHOR.id},
+    )
+    # Turn 1: produces a citation to ANCHOR.
+    first_model = Model()
+    first_model.parts = [f"{ANCHOR.text} [1]"]
+    workflow = Workflow(
+        MemoryService(sessions), first_model, Search(), classifier=OtherIntent()
+    )
+    first = await workflow.run(request_data, discard)
+    assert first.kind == "finished" and first.sources
+
+    # Turn 2: calls get_past_citations and receives metadata + indexed chunk text.
+    workflow_two = Workflow(
+        MemoryService(sessions), PastCitationCaller(), Search(), classifier=OtherIntent()
+    )
+    second = await workflow_two.run(
+        replace(
+            request_data,
+            request_id=uuid4().hex,
+            question="Can you remind me where that came from?",
+        ),
+        discard,
+    )
+    assert second.kind == "finished"
+
+    # Turn 3: verify past tool_call/tool messages are NOT fed back in LLM history.
+    third_model = Model()
+    third_model.parts = ["CHAT: Sure, happy to help."]
+    workflow_three = Workflow(
+        MemoryService(sessions), third_model, Search(), classifier=OtherIntent()
+    )
+    await workflow_three.run(
+        replace(
+            request_data,
+            request_id=uuid4().hex,
+            question="Thanks!",
+        ),
+        discard,
+    )
+    prior_messages = third_model.messages[-1][1:-1]
+    assert prior_messages
+    assert all(m.role in ("user", "assistant") and not m.tool_call for m in prior_messages)
+
+    # DB tool row persisted metadata only (without passage text).
+    from sqlalchemy import select
+    from app.chat.models import ToolCall as ToolRecord
+
+    async with sessions() as db:
+        record = await db.scalar(
+            select(ToolRecord).where(ToolRecord.name == "get_past_citations")
+        )
+        assert record is not None
+        assert "text" not in record.result["citations"][0]
+        assert record.result["citations"][0]["chunk_id"] == ANCHOR.id
+        # Scoped query never leaks citations from another chat.
+        assert (
+            await citations_mod.load_past_citations(db, uuid4(), limit=5) == []
+        )
+
+
+async def test_past_citations_rejects_bad_arguments(sessions, request_data):
+    from app.agent.providers import ToolCall
+    from app.workflow.intent import Decision, Intent
+
+    class OtherIntent:
+        async def classify(self, question, history):
+            return Decision(intent=Intent.OTHER)
+
+    class BadCaller:
+        async def stream(self, messages, *, tools):
+            if tools:
+                yield ToolCall(
+                    id="bad-1",
+                    name="get_past_citations",
+                    arguments={"chat_id": "other-chat"},
+                )
+                yield Finished("tool_calls")
+                return
+            yield Text("UNKNOWN: Unable to fetch.")
+            yield Finished("stop")
+
+    workflow = Workflow(
+        MemoryService(sessions), BadCaller(), Search(), classifier=OtherIntent()
+    )
+    result = await workflow.run(request_data, discard)
+    assert result.kind == "finished"

@@ -16,7 +16,8 @@ from app.agent.providers import (
     ToolCall,
     ToolRequestError,
 )
-from app.agent.tools import TOOLS, execute
+from app.agent.tools import PAST_CITATIONS_TOOL, TOOLS, execute
+from app.agent.tools.citations import DEFAULT_LIMIT, MAX_LIMIT, chunk_texts, load_past_citations
 from app.agent.tools.document import READ, indexed_document, read_document
 from app.chat.service import record_tool
 from app.core.config import settings
@@ -29,7 +30,7 @@ from .evidence import instructions, prompt
 
 REFERENCE = re.compile(r"\[([1-9][0-9]?)\]")
 UNSAFE = re.compile(
-    r"\b(?:ASK|UNKNOWN|CLOCK):|[\[\]<>]|(?:\w+://|www\.|javascript:|data:)|\b[\w-]+\.(?:com|org|in|edu|net|io|gov)\b",
+    r"\b(?:ASK|UNKNOWN|CLOCK|CHAT):|[\[\]<>]|(?:\w+://|www\.|javascript:|data:)|\b[\w-]+\.(?:com|org|in|edu|net|io|gov)\b",
     re.IGNORECASE,
 )
 UNCERTAIN = "I couldn't verify that from the available campus records."
@@ -181,6 +182,19 @@ def validate_batch(
         if call.name == "get_current_datetime":
             if call.arguments:
                 raise ToolRequestError("Malformed tool request")
+        elif call.name == PAST_CITATIONS_TOOL.name:
+            if not set(call.arguments) <= {"limit", "query"}:
+                raise ToolRequestError("Malformed tool request")
+            if "limit" in call.arguments and (
+                type(call.arguments["limit"]) is not int
+                or not 1 <= call.arguments["limit"] <= MAX_LIMIT
+            ):
+                raise ToolRequestError("Malformed tool request")
+            if "query" in call.arguments and (
+                type(call.arguments["query"]) is not str
+                or len(call.arguments["query"]) > 200
+            ):
+                raise ToolRequestError("Malformed tool request")
         else:
             source = call.arguments.get("source")
             if (
@@ -239,7 +253,7 @@ async def generate(
             pending += event.delta
             if len(pending) > 8192:
                 raise ProviderError("Unbounded output")
-            if pending.lstrip().startswith(("ASK:", "UNKNOWN:")):
+            if pending.lstrip().startswith(("ASK:", "UNKNOWN:", "CHAT:")):
                 continue
             while match := REFERENCE.search(pending):
                 claim = pending[: match.start()].strip()
@@ -266,15 +280,18 @@ async def generate(
                     return {"repeat": False}
         prefix, _, reply = pending.strip().partition(":")
         reply = reply.strip()
+        if prefix == "CHAT":
+            # Small models may reflexively append a trailing [1] marker on CHAT: replies.
+            reply = REFERENCE.sub("", reply).strip()
         if (
-            prefix not in ("ASK", "UNKNOWN")
+            prefix not in ("ASK", "UNKNOWN", "CHAT")
             or not reply
             or len(reply) > 380
-            or UNSAFE.search(reply)
+            or not safe_claim(reply, "")
             or (prefix == "ASK" and not reply.endswith("?"))
         ):
             reply = UNCERTAIN
-        elif prefix == "ASK" or reply.endswith("?"):
+        elif prefix == "ASK" or (prefix != "CHAT" and reply.endswith("?")):
             prior = {
                 t.messages[-1]["content"].strip().casefold()
                 for t in state["snapshot"].recent
@@ -301,7 +318,34 @@ async def tools(state: State, runtime: Runtime[Run]) -> State:
     documents = state.get("documents", {}).copy()
     for call in state["requests"]:
         seen.append(encode([call.name, call.arguments]))
-        result = execute(call, state["evidence"])
+        stored_result = None
+        if call.name == PAST_CITATIONS_TOOL.name:
+            async with run.memory.sessions() as db:
+                items = await load_past_citations(
+                    db,
+                    req.chat_id,
+                    exclude_turn_id=run.turn_id,
+                    limit=call.arguments.get("limit", DEFAULT_LIMIT),
+                    query=call.arguments.get("query"),
+                )
+            if not items:
+                result = {"error": "No matching past citations found in this chat."}
+            else:
+                texts = await asyncio.to_thread(
+                    chunk_texts, [item["chunk_id"] for item in items]
+                )
+                for item in items:
+                    if item["chunk_id"] in texts:
+                        item["text"] = texts[item["chunk_id"]]
+                result = {"citations": items}
+                # Persist metadata only (omit passage text) to keep tool history compact.
+                stored_result = {
+                    "citations": [
+                        {k: v for k, v in item.items() if k != "text"} for item in items
+                    ]
+                }
+        else:
+            result = execute(call, state["evidence"])
         if call.name == READ.name:
             label = call.arguments.get("source")
             item = state["evidence"].get(label) if type(label) is int else None
@@ -355,7 +399,7 @@ async def tools(state: State, runtime: Runtime[Run]) -> State:
                 # Do not persist downloaded documents into future memory.
                 result={"source": result["source"], "characters": len(result["text"])}
                 if call.name == READ.name and not failed
-                else result,
+                else (stored_result if stored_result is not None else result),
                 failed=failed,
             )
         messages.extend(

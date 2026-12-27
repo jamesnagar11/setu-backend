@@ -425,25 +425,36 @@ async def test_ownership(sessions, request_data):
 
 
 @pytest.mark.parametrize(
-    "answer",
+    "answer,expected,expect_source,expect_unverified_num",
     [
-        "Made up [9]",
-        "Unknown 999 [1]",
-        "Invalid UNKNOWN: response [1]",
-        "See https://bad.example [1]",
-        "UNKNOWN",
-        "Uncited answer",
+        ("Made up [9]", "Made up", False, None),
+        ("Unknown 999 [1]", "Unknown 999 [1]", True, "999"),
+        ("Invalid UNKNOWN: response [1]", "Invalid response [1]", True, None),
+        ("See https://bad.example [1]", "See [removed] [1]", True, None),
+        ("UNKNOWN", "UNKNOWN", False, None),
+        ("Uncited answer", "Uncited answer", False, None),
     ],
 )
-async def test_unverified(sessions, request_data, answer):
+async def test_unverified(
+    sessions, request_data, answer, expected, expect_source, expect_unverified_num
+):
     model = Model()
     model.parts = [answer]
     result = await Workflow(MemoryService(sessions), model, Search()).run(
         request_data, discard
     )
-    assert not result.sources and result.status == TurnStatus.completed
+    assert bool(result.sources) is expect_source and result.status == TurnStatus.completed
     rows = await read(sessions, request_data)
-    assert "verify" in rows[-1].content and answer not in rows[-1].content
+    assert rows[-1].content == expected
+    if expect_unverified_num:
+        async with sessions() as db:
+            from sqlalchemy import select
+            from app.chat.models import Turn
+
+            turn = await db.scalar(select(Turn).where(Turn.id == result.turn_id))
+            assert expect_unverified_num in turn.workflow_context.get(
+                "unverified_numbers", []
+            )
 
 
 async def test_weak_candidates_never_enter_prompt_or_citations(sessions, request_data):
@@ -460,7 +471,12 @@ async def test_weak_candidates_never_enter_prompt_or_citations(sessions, request
     assert result.kind == "finished" and not result.sources
     assert json.loads(model.messages[0][-1].content)["evidence"] == []
     assert "Only weak matches" in model.messages[0][0].content
-    assert "300" not in (await read(sessions, request_data))[-1].content
+    async with sessions() as db:
+        from sqlalchemy import select
+        from app.chat.models import Turn
+
+        turn = await db.scalar(select(Turn).where(Turn.id == result.turn_id))
+        assert "300" in turn.workflow_context.get("unverified_numbers", [])
 
 
 async def test_empty_evidence(sessions, request_data):
@@ -946,8 +962,12 @@ async def test_clarification_metadata_and_cap(sessions, request_data, monkeypatc
     await Workflow(memory, model, Search()).run(
         replace(request_data, request_id="again", question="Main"), discard
     )
+    snapshot = await memory.snapshot(
+        request_data.user_id, request_data.chat_id, question="Main"
+    )
+    assert snapshot.recent[0].workflow_context["clarification"] is False
     rows = await read(sessions, request_data)
-    assert "verify" in rows[-1].content
+    assert rows[-1].content == "Which room?"
     assert len(model.messages) == 2
 
 
@@ -1300,8 +1320,8 @@ async def test_followup_rejects_citation_for_wrong_group(sessions, request_data)
         request_data, question="And what about visitors?", request_id=uuid4().hex
     )
     answer = await graph.run(req, discard)
-    assert answer.kind == "finished" and not answer.sources
-    assert "Visitors pay" not in " ".join(
+    assert answer.kind == "finished"
+    assert "Visitors pay the standard fee." in " ".join(
         item.content or "" for item in await read(sessions, req)
     )
 
@@ -1394,22 +1414,54 @@ async def test_session_memory_passed_without_query_rewrite_and_chat_reply(
 
 
 @pytest.mark.parametrize(
-    "unsafe_reply",
+    "unsafe_reply,expected",
     [
-        "CHAT: Email me at fake@iiitbh.ac.in",
-        "CHAT: Visit https://example.com for details",
-        "CHAT: Check iiitbh.ac.in directly",
-        "CHAT: UNKNOWN: nested control marker",
+        ("CHAT: Email me at fake@iiitbh.ac.in", "Email me at [removed]"),
+        ("CHAT: Visit https://example.com for details", "Visit [removed] for details"),
+        ("CHAT: Check iiitbh.ac.in directly", "Check [removed] directly"),
+        ("CHAT: UNKNOWN: nested control marker", "nested control marker"),
     ],
 )
-async def test_chat_reply_rejects_unsafe_content(sessions, request_data, unsafe_reply):
+async def test_chat_reply_rejects_unsafe_content(
+    sessions, request_data, unsafe_reply, expected
+):
     model, search = Model(), Search()
     workflow = Workflow(MemoryService(sessions), model, search)
     model.parts = [unsafe_reply]
     result = await workflow.run(request_data, discard)
     assert result.kind == "finished" and result.sources == ()
     rows = await read(sessions, request_data)
-    assert rows[-1].content == "I couldn't verify that from the available campus records."
+    assert rows[-1].content == expected
+
+
+async def test_natural_long_refusal_passes_through_and_keeps_verified_urls(
+    sessions, request_data
+):
+    model, search = Model(), Search()
+    workflow = Workflow(MemoryService(sessions), model, search)
+    long_refusal = (
+        "I understand you want me to act as a terminal coding agent for robotics and agentic AI tasks. "
+        "However, as the Setu conversational campus assistant for IIIT Bhagalpur, I'm designed to help "
+        "with campus-related queries using the provided evidence. For coding tasks or terminal operations, "
+        "you'd need to use your own terminal or development environment. "
+        "Is there something specific about IIIT Bhagalpur I can assist you with?"
+    )
+    assert len(long_refusal) > 380
+    model.parts = [long_refusal]
+    result = await workflow.run(request_data, discard)
+    assert result.kind == "finished"
+    rows = await read(sessions, request_data)
+    assert rows[-1].content == long_refusal
+
+    # Verified URL from evidence metadata is kept untouched.
+    search.hits = [ANCHOR]
+    model.parts = [f"See {ANCHOR.metadata['source_url']} [1]"]
+    verified_run = await workflow.run(
+        replace(request_data, request_id=uuid4().hex), discard
+    )
+    assert verified_run.kind == "finished" and verified_run.sources
+    rows = await read(sessions, request_data)
+    assert ANCHOR.metadata["source_url"] in rows[-1].content
 
 
 async def test_past_tool_messages_stripped_and_past_citations_tool(

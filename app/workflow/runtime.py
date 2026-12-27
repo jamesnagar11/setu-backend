@@ -4,7 +4,8 @@ import asyncio
 from contextlib import AsyncExitStack
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langsmith import tracing_context
+from langsmith import Client as LangSmithClient
+from langsmith import trace, tracing_context
 
 from app.agent.providers import Provider, ProviderError
 from app.chat import service
@@ -21,6 +22,22 @@ from .intent import Classifier
 from .nodes.evidence import ContextOverflow
 from .nodes.finalize import persist
 from .state import Emit, Event, Request, Run, Search
+
+
+_LANGSMITH_CLIENTS: dict[tuple[str, str], LangSmithClient] = {}
+
+
+def _langsmith_client() -> LangSmithClient | None:
+    if not settings.langsmith_enabled:
+        return None
+    key = settings.LANGSMITH_API_KEY.get_secret_value().strip()
+    url = settings.LANGSMITH_ENDPOINT.strip()
+    cache_key = (key, url)
+    client = _LANGSMITH_CLIENTS.get(cache_key)
+    if client is None:
+        client = LangSmithClient(api_key=key, api_url=url)
+        _LANGSMITH_CLIENTS[cache_key] = client
+    return client
 
 
 class LazySearch:
@@ -122,12 +139,53 @@ class Workflow:
         try:
             async with asyncio.timeout(self.timeout), self.slots:
                 await emit(Event("started", turn.id))
-                with tracing_context(enabled=False), verified_points():
+                ls_client = _langsmith_client()
+                ls_enabled = ls_client is not None
+                ls_meta = {
+                    "chat_id": str(request.chat_id),
+                    "turn_id": str(turn.id),
+                    "request_id": request.request_id,
+                    "user_id": request.user_id,
+                    "provider": settings.LLM_PROVIDER,
+                    "model": settings.LLM_MODEL,
+                    "environment": settings.ENVIRONMENT,
+                }
+                with (
+                    tracing_context(
+                        enabled=ls_enabled,
+                        project_name=settings.LANGSMITH_PROJECT if ls_enabled else None,
+                        client=ls_client,
+                        metadata=ls_meta if ls_enabled else None,
+                        tags=[settings.ENVIRONMENT, settings.LLM_PROVIDER]
+                        if ls_enabled
+                        else None,
+                    ),
+                    trace(
+                        name="setu.workflow",
+                        run_type="chain",
+                        inputs={
+                            "question": request.question,
+                            "chat_id": str(request.chat_id),
+                            "turn_id": str(turn.id),
+                        },
+                        metadata=ls_meta if ls_enabled else None,
+                    ) as root_run,
+                    verified_points(),
+                ):
                     result = await self.graph.ainvoke(
                         {},
                         context=run,
                         config={"callbacks": [observer]} if observer else None,
                     )
+                    if root_run is not None:
+                        root_run.end(
+                            outputs={
+                                "answer": run.text,
+                                "sources": [s.model_dump(mode="json") for s in run.sources],
+                                "completed": bool(result.get("completed")),
+                                "workflow_context": run.workflow_context,
+                            }
+                        )
         except asyncio.CancelledError:
             await persist(run, TurnStatus.interrupted)
             raise

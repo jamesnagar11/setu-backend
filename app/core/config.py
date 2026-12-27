@@ -70,6 +70,11 @@ class Settings(BaseSettings):
     WORKFLOW_TIMEOUT_SECONDS: float = Field(default=160, gt=0, le=900)
     WORKFLOW_CONCURRENCY: int = Field(default=4, ge=1, le=32)
 
+    LANGSMITH_API_KEY: SecretStr = SecretStr("")
+    LANGSMITH_TRACING: bool | None = None
+    LANGSMITH_PROJECT: str = "setu-backend"
+    LANGSMITH_ENDPOINT: str = "https://api.smith.langchain.com"
+
     PRELOAD_RETRIEVER: bool = False
 
     VOICE_ENGINE: Literal["vosk", "hinglish-swift"] = "vosk"
@@ -131,6 +136,13 @@ class Settings(BaseSettings):
                 "JWT_SECRET_KEY must be at least 32 characters in staging/production environments."
             )
         return self
+
+    @property
+    def langsmith_enabled(self) -> bool:
+        has_key = bool(self.LANGSMITH_API_KEY.get_secret_value().strip())
+        if self.LANGSMITH_TRACING is not None:
+            return self.LANGSMITH_TRACING and has_key
+        return has_key and self.ENVIRONMENT != "test"
 
 
 settings = Settings()

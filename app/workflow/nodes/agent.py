@@ -5,6 +5,7 @@ from contextlib import aclosing
 from typing import cast
 
 from langgraph.runtime import Runtime
+from langsmith import trace
 
 from app.agent.providers import (
     Event,
@@ -33,19 +34,149 @@ UNSAFE = re.compile(
     r"\b(?:ASK|UNKNOWN|CLOCK|CHAT):|[\[\]<>]|(?:\w+://|www\.|javascript:|data:)|\b[\w-]+\.(?:com|org|in|edu|net|io|gov)\b",
     re.IGNORECASE,
 )
+CONTROL_PREFIX = re.compile(r"\b(?:ASK|UNKNOWN|CLOCK|CHAT):\s*", re.IGNORECASE)
+THINK_TAG = re.compile(r"<(?:think|thinking|reasoning)>.*?</(?:think|thinking|reasoning)>|</?(?:think|thinking|reasoning)>", re.IGNORECASE | re.DOTALL)
+UNSAFE_SCHEME = re.compile(r"\b(?:javascript|data):[^\s<>\"'\])]*", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\s<>\"'\])]+", re.IGNORECASE)
+DOMAIN_RE = re.compile(
+    r"(?<![\w@/.:-])(?:www\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|in|edu|net|io|gov|ac\.in|gov\.in|co\.in)(?![\w-])",
+    re.IGNORECASE,
+)
 UNCERTAIN = "I couldn't verify that from the available campus records."
 
 
 def numbers(text: str) -> set[str]:
-    return {
-        s.replace(",", "").removesuffix(".00")
-        for s in re.findall(r"\d+(?:[.,]\d+)*", text)
-    }
+    result: set[str] = set()
+    for raw in re.findall(r"\d+(?:[.,]\d+)*", text):
+        cleaned = raw.replace(",", "").removesuffix(".00")
+        result.add(cleaned)
+        stripped = cleaned.lstrip("0")
+        if stripped:
+            result.add(stripped)
+    for start, end in re.findall(r"\b((?:19|20)\d{2})\s*[-–]\s*(\d{2})\b", text):
+        result.add(start[:2] + end)
+    return result
 
 
 ADDRESS = re.compile(
     r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+(?![\w-])", re.IGNORECASE
 )
+
+
+def _normalize_url(url: str) -> str:
+    return url.rstrip(".,;:!?)]>").casefold()
+
+
+def verified_evidence(state: State) -> dict[str, set[str]]:
+    """Build turn-wide sets of verified emails, URLs, domains, and numbers."""
+    from urllib.parse import urlsplit
+
+    chunks: list[str] = []
+    urls: set[str] = set()
+    domains: set[str] = set()
+    for label, item in (state.get("evidence") or {}).items():
+        if item and item.chunk:
+            meta = item.chunk.metadata or {}
+            chunks.append(str(meta.get("original_text") or item.chunk.text or ""))
+            src_url = meta.get("source_url")
+            if isinstance(src_url, str) and src_url:
+                urls.add(_normalize_url(src_url))
+                chunks.append(src_url)
+            for asset in meta.get("related_assets") or ():
+                if isinstance(asset, str) and asset:
+                    urls.add(_normalize_url(asset))
+                    chunks.append(asset)
+            for loc in meta.get("locators") or ():
+                if isinstance(loc, dict):
+                    for link in loc.get("links") or ():
+                        if isinstance(link, str) and link:
+                            urls.add(_normalize_url(link))
+                            chunks.append(link)
+        doc_text = (state.get("documents") or {}).get(label)
+        if isinstance(doc_text, str) and doc_text:
+            chunks.append(doc_text)
+    snapshot = state.get("snapshot")
+    if snapshot is not None:
+        for turn in getattr(snapshot, "recent", ()) or ():
+            for msg in getattr(turn, "messages", ()) or ():
+                if msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                    chunks.append(msg["content"])
+    combined = "\n".join(chunks)
+    normalized_body = re.sub(
+        r"\s*(?:\[at\]|\(at\))\s*", "@", combined, flags=re.IGNORECASE
+    )
+    emails = {v.casefold() for v in ADDRESS.findall(normalized_body)}
+    for found_url in URL_RE.findall(combined):
+        urls.add(_normalize_url(found_url))
+    for email in emails:
+        domains.add(email.rsplit("@", 1)[-1].casefold())
+    for u in urls:
+        try:
+            host = urlsplit(u).hostname
+            if host:
+                domains.add(host.casefold().removeprefix("www."))
+                domains.add(host.casefold())
+        except ValueError:
+            pass
+    for dom in DOMAIN_RE.findall(combined):
+        low = dom.casefold()
+        domains.add(low)
+        domains.add(low.removeprefix("www."))
+    return {
+        "emails": emails,
+        "urls": urls,
+        "domains": domains,
+        "numbers": numbers(combined),
+    }
+
+
+def sanitize_output(text: str, verified: dict[str, set[str]]) -> tuple[str, dict]:
+    """Keep natural text intact; mask only unverified emails, URLs, domains, and control artifacts."""
+    stats = {"masked_emails": 0, "masked_urls": 0, "masked_domains": 0}
+    cleaned = THINK_TAG.sub("", text)
+    cleaned = "".join(
+        ch for ch in cleaned if ord(ch) >= 32 or ch in "\n\r\t"
+    )
+    cleaned = CONTROL_PREFIX.sub("", cleaned)
+    cleaned = UNSAFE_SCHEME.sub("[removed]", cleaned)
+
+    saved: list[str] = []
+
+    def stash(value: str) -> str:
+        idx = len(saved)
+        saved.append(value)
+        return f"\x00V{idx}\x00"
+
+    def check_email(match: re.Match[str]) -> str:
+        value = match.group(0)
+        if value.casefold() in verified["emails"]:
+            return stash(value)
+        stats["masked_emails"] += 1
+        return "[removed]"
+
+    def check_url(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        trimmed = raw.rstrip(".,;:!?)]>")
+        suffix = raw[len(trimmed) :]
+        if _normalize_url(trimmed) in verified["urls"]:
+            return stash(trimmed) + suffix
+        stats["masked_urls"] += 1
+        return "[removed]" + suffix
+
+    def check_domain(match: re.Match[str]) -> str:
+        value = match.group(0)
+        low = value.casefold()
+        if low in verified["domains"] or low.removeprefix("www.") in verified["domains"]:
+            return value
+        stats["masked_domains"] += 1
+        return "[removed]"
+
+    cleaned = ADDRESS.sub(check_email, cleaned)
+    cleaned = URL_RE.sub(check_url, cleaned)
+    cleaned = DOMAIN_RE.sub(check_domain, cleaned)
+    for idx, value in enumerate(saved):
+        cleaned = cleaned.replace(f"\x00V{idx}\x00", value)
+    return cleaned.strip(), stats
 
 
 def safe_claim(claim, body):
@@ -100,38 +231,32 @@ def linked_file(item):
 
 
 async def cited(run: Run, state: State, label: int, claim: str):
+    verified = verified_evidence(state)
+    cleaned, stats = sanitize_output(claim, verified)
+    if any(stats.values()):
+        existing = run.workflow_context.setdefault(
+            "masking", {"masked_emails": 0, "masked_urls": 0, "masked_domains": 0}
+        )
+        for key, count in stats.items():
+            existing[key] += count
     item = state["evidence"].get(label)
-    if (
-        not item
-        or not item.source
-        or not safe_claim(
-            claim,
-            (item.chunk.metadata.get("original_text") or item.chunk.text)
-            + " "
-            + state.get("documents", {}).get(label, ""),
-        )
-        or not numbers(claim)
-        <= numbers(item.chunk.text + " " + state.get("documents", {}).get(label, ""))
-    ):
+    if cleaned:
+        unmatched = sorted(numbers(cleaned) - verified["numbers"])
+        if unmatched:
+            # Warn in workflow_context/LangSmith only; never silently drop the sentence.
+            warned = run.workflow_context.setdefault("unverified_numbers", [])
+            for num in unmatched:
+                if num not in warned:
+                    warned.append(num)
+    if not item or not item.source:
+        if cleaned.strip(" .,;"):
+            await run.publish((" " if run.text else "") + cleaned, run.sources.copy())
         return
-    if changes := state.get("changed_terms"):
-        # Do not silently substitute another citation. Reject claims which
-        # reuse a changed qualifier from a different evidence passage.
-        passage = (
-            (item.chunk.metadata.get("original_text") or item.chunk.text)
-            + " "
-            + state.get("documents", {}).get(label, "")
-        )
-        if any(
-            coverage([term], claim) and not coverage([term], passage)
-            for term in changes
-        ):
-            return
-    if not claim.strip(" .,;") and not run.text:
+    if not cleaned.strip(" .,;") and not run.text:
         return
     # Adjacent repeated labels can arrive across separate stream deltas.
     if (
-        not claim
+        not cleaned
         and item.source in run.sources
         and run.text.endswith(f"[{run.sources.index(item.source) + 1}]")
     ):
@@ -145,7 +270,7 @@ async def cited(run: Run, state: State, label: int, claim: str):
         if attachment and all(s.url != attachment.url for s in sources):
             sources.append(attachment)
     await run.publish(
-        (" " if run.text else "") + (claim + " " if claim else "") + f"[{position}]",
+        (" " if run.text else "") + (cleaned + " " if cleaned else "") + f"[{position}]",
         sources,
     )
 
@@ -230,35 +355,69 @@ async def generate(
     state: State, run: Run, messages: list[Message], tools: tuple[Tool, ...]
 ) -> State:
     pending = ""
+    raw_chunks: list[str] = []
     calls: list[ToolCall] = []
     done = None
-    async with aclosing(
-        cast(AsyncGenerator[Event], run.provider.stream(messages, tools=tools))
-    ) as stream:
-        async for event in stream:
-            if isinstance(event, Finished):
-                done = event.reason
-                break
-            if isinstance(event, ToolCall):
-                if run.text:
-                    raise ToolRequestError("Late tool call")
-                if len(calls) + state["calls"] >= 2:
-                    raise ToolRequestError("Tool budget exceeded")
-                if event.name not in {tool.name for tool in tools}:
-                    raise ToolRequestError("Unsupported tool")
-                calls.append(event)
-                continue
-            if not isinstance(event, Text):
-                raise ProviderError("Unexpected provider event")
-            pending += event.delta
-            if len(pending) > 8192:
-                raise ProviderError("Unbounded output")
-            if pending.lstrip().startswith(("ASK:", "UNKNOWN:", "CHAT:")):
-                continue
-            while match := REFERENCE.search(pending):
-                claim = pending[: match.start()].strip()
-                pending = pending[match.end() :]
-                await cited(run, state, int(match[1]), claim)
+    usage = None
+    with trace(
+        name=f"llm.{settings.LLM_PROVIDER}",
+        run_type="llm",
+        inputs={
+            "messages": [m.model_dump(exclude_none=True) for m in messages],
+            "tools": [t.model_dump() for t in tools],
+        },
+        metadata={
+            "ls_provider": settings.LLM_PROVIDER,
+            "ls_model_name": settings.LLM_MODEL,
+            "intent": state["decision"].intent.value,
+            "tool_round": state.get("calls", 0),
+        },
+    ) as llm_run:
+        async with aclosing(
+            cast(AsyncGenerator[Event], run.provider.stream(messages, tools=tools))
+        ) as stream:
+            async for event in stream:
+                if isinstance(event, Finished):
+                    done = event.reason
+                    usage = event.usage
+                    break
+                if isinstance(event, ToolCall):
+                    if run.text:
+                        raise ToolRequestError("Late tool call")
+                    if len(calls) + state["calls"] >= 2:
+                        raise ToolRequestError("Tool budget exceeded")
+                    if event.name not in {tool.name for tool in tools}:
+                        raise ToolRequestError("Unsupported tool")
+                    calls.append(event)
+                    continue
+                if not isinstance(event, Text):
+                    raise ProviderError("Unexpected provider event")
+                raw_chunks.append(event.delta)
+                pending += event.delta
+                if len(pending) > 8192:
+                    raise ProviderError("Unbounded output")
+                if pending.lstrip().startswith(("ASK:", "UNKNOWN:", "CHAT:")):
+                    continue
+                while match := REFERENCE.search(pending):
+                    claim = pending[: match.start()].strip()
+                    pending = pending[match.end() :]
+                    await cited(run, state, int(match[1]), claim)
+        if llm_run is not None:
+            outputs = {
+                "raw_text": "".join(raw_chunks),
+                "tool_calls": [c.model_dump() for c in calls],
+                "finish_reason": done,
+                "published_text": run.text,
+                "published_sources": len(run.sources),
+            }
+            if usage is not None:
+                outputs["usage_metadata"] = {
+                    "input_tokens": usage.input_tokens or 0,
+                    "output_tokens": usage.output_tokens or 0,
+                    "total_tokens": (usage.input_tokens or 0)
+                    + (usage.output_tokens or 0),
+                }
+            llm_run.end(outputs=outputs)
     if done == "tool_calls" and calls and not run.text:
         validate_batch(state, messages, calls)
         return {"messages": messages, "requests": calls, "repeat": True}
@@ -278,35 +437,51 @@ async def generate(
                         [],
                     )
                     return {"repeat": False}
-        prefix, _, reply = pending.strip().partition(":")
-        reply = reply.strip()
+        raw_pending = pending.strip()
+        prefix = ""
+        reply = raw_pending
+        cand_prefix, sep, rest = raw_pending.partition(":")
+        if sep and cand_prefix.strip().upper() in ("ASK", "UNKNOWN", "CHAT"):
+            prefix = cand_prefix.strip().upper()
+            reply = rest.strip()
         if prefix == "CHAT":
-            # Small models may reflexively append a trailing [1] marker on CHAT: replies.
             reply = REFERENCE.sub("", reply).strip()
-        if (
-            prefix not in ("ASK", "UNKNOWN", "CHAT")
-            or not reply
-            or len(reply) > 380
-            or not safe_claim(reply, "")
-            or (prefix == "ASK" and not reply.endswith("?"))
-        ):
+        verified = verified_evidence(state)
+        reply, stats = sanitize_output(reply, verified)
+        if any(stats.values()):
+            existing = run.workflow_context.setdefault(
+                "masking", {"masked_emails": 0, "masked_urls": 0, "masked_domains": 0}
+            )
+            for key, count in stats.items():
+                existing[key] += count
+        if reply:
+            unmatched = sorted(numbers(reply) - verified["numbers"])
+            if unmatched:
+                warned = run.workflow_context.setdefault("unverified_numbers", [])
+                for num in unmatched:
+                    if num not in warned:
+                        warned.append(num)
+        if not reply:
             reply = UNCERTAIN
-        elif prefix == "ASK" or (prefix != "CHAT" and reply.endswith("?")):
+        elif prefix == "ASK":
             prior = {
                 t.messages[-1]["content"].strip().casefold()
                 for t in state["snapshot"].recent
                 if t.messages and t.seq in state["selected_turns"]
             }
             if (
-                state["clarification_depth"] >= settings.MAX_CLARIFICATIONS
-                or reply.casefold() in prior
+                state["clarification_depth"] < settings.MAX_CLARIFICATIONS
+                and reply.casefold() not in prior
             ):
-                reply = UNCERTAIN
-            else:
                 run.workflow_context.update(
                     clarification=True, depth=state["clarification_depth"] + 1
                 )
         await run.publish(reply, [])
+    elif pending.strip():
+        verified = verified_evidence(state)
+        tail, stats = sanitize_output(pending.strip(), verified)
+        if tail:
+            await run.publish(" " + tail, run.sources.copy())
     return {"repeat": False}
 
 

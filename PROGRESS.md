@@ -71,3 +71,7 @@ The [pilot report](scripts/V6_PILOT.md) includes the five failure diagnoses, 60 
 Iteration 4 • Opt-in structured-v7 implemented and compared offline on 75 new questions. See scripts/V7_AUDIT.md. No live publication or profile switch. Blind release testing, acquisition and end-to-end latency verification remain open.
 
 Iteration 4 • Retrieval revision. All original 11 misses recovered with one new miss (74/75). Frozen holdout 41/48, empty selection on 7/9 negatives. Real E5 and temporary local Qdrant validated on 25 cached documents. Local tests 146 passed, one skipped. Docker PostgreSQL fresh and legacy 85 passed, one skipped each. No live publication. See scripts/ITERATION4_VALIDATION.md for latency, release limits and commands.
+
+## Iteration 6 - Browser workflow and persistent conversations
+
+See scripts/ITERATION6.md. The authenticated socket delivers versioned AG-UI payloads for typed and hands-free turns. History uses owner-scoped REST endpoints. The web client retains pending turns, ignores duplicate deltas and recovers stored messages on refresh or disconnect. The production browser was checked with a local API and Socket.IO, temporary SQLite and scripted LangGraph inference. Fake browser audio verified dictation and hands-free UI transitions. Live campus answer quality, physical microphone quality and paid providers need manual validation. Keep iteration 7 on hold pending review.

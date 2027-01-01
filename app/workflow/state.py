@@ -39,11 +39,14 @@ class Request:
 
 @dataclass(frozen=True)
 class Event:
-    kind: Literal["started", "text", "finished", "duplicate", "error"]
+    kind: Literal[
+        "started", "tool_start", "tool_end", "text", "finished", "duplicate", "error"
+    ]
     turn_id: UUID
     text: str = ""
     sources: tuple[Source, ...] = ()
     status: TurnStatus | None = None
+    tool_name: str = ""
 
 
 type Emit = Callable[[Event], Awaitable[None]]

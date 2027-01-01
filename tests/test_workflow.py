@@ -443,12 +443,15 @@ async def test_unverified(
     result = await Workflow(MemoryService(sessions), model, Search()).run(
         request_data, discard
     )
-    assert bool(result.sources) is expect_source and result.status == TurnStatus.completed
+    assert (
+        bool(result.sources) is expect_source and result.status == TurnStatus.completed
+    )
     rows = await read(sessions, request_data)
     assert rows[-1].content == expected
     if expect_unverified_num:
         async with sessions() as db:
             from sqlalchemy import select
+
             from app.chat.models import Turn
 
             turn = await db.scalar(select(Turn).where(Turn.id == result.turn_id))
@@ -473,6 +476,7 @@ async def test_weak_candidates_never_enter_prompt_or_citations(sessions, request
     assert "Only weak matches" in model.messages[0][0].content
     async with sessions() as db:
         from sqlalchemy import select
+
         from app.chat.models import Turn
 
         turn = await db.scalar(select(Turn).where(Turn.id == result.turn_id))
@@ -1378,9 +1382,7 @@ async def test_session_memory_passed_without_query_rewrite_and_chat_reply(
     model, search = Model(), Search()
     workflow = Workflow(MemoryService(sessions), model, search)
     model.parts = ["CHAT: Nice to meet you, James! How can I help you today?"]
-    first = await workflow.run(
-        replace(request_data, question="I am James"), discard
-    )
+    first = await workflow.run(replace(request_data, question="I am James"), discard)
     assert first.kind == "finished" and first.sources == ()
 
     model.parts = ["CHAT: Your name is James. [1]"]
@@ -1401,6 +1403,7 @@ async def test_session_memory_passed_without_query_rewrite_and_chat_reply(
     # CHAT: replies with a question mark must not open clarification state.
     async with sessions() as db:
         from sqlalchemy import select
+
         from app.chat.models import Turn
 
         turns = (
@@ -1508,7 +1511,10 @@ async def test_past_tool_messages_stripped_and_past_citations_tool(
 
     # Turn 2: calls get_past_citations and receives metadata + indexed chunk text.
     workflow_two = Workflow(
-        MemoryService(sessions), PastCitationCaller(), Search(), classifier=OtherIntent()
+        MemoryService(sessions),
+        PastCitationCaller(),
+        Search(),
+        classifier=OtherIntent(),
     )
     second = await workflow_two.run(
         replace(
@@ -1536,10 +1542,13 @@ async def test_past_tool_messages_stripped_and_past_citations_tool(
     )
     prior_messages = third_model.messages[-1][1:-1]
     assert prior_messages
-    assert all(m.role in ("user", "assistant") and not m.tool_call for m in prior_messages)
+    assert all(
+        m.role in ("user", "assistant") and not m.tool_call for m in prior_messages
+    )
 
     # DB tool row persisted metadata only (without passage text).
     from sqlalchemy import select
+
     from app.chat.models import ToolCall as ToolRecord
 
     async with sessions() as db:
@@ -1550,9 +1559,7 @@ async def test_past_tool_messages_stripped_and_past_citations_tool(
         assert "text" not in record.result["citations"][0]
         assert record.result["citations"][0]["chunk_id"] == ANCHOR.id
         # Scoped query never leaks citations from another chat.
-        assert (
-            await citations_mod.load_past_citations(db, uuid4(), limit=5) == []
-        )
+        assert await citations_mod.load_past_citations(db, uuid4(), limit=5) == []
 
 
 async def test_past_citations_rejects_bad_arguments(sessions, request_data):
@@ -1581,3 +1588,153 @@ async def test_past_citations_rejects_bad_arguments(sessions, request_data):
     )
     result = await workflow.run(request_data, discard)
     assert result.kind == "finished"
+
+
+async def test_realtime_turn_transport(sessions, request_data, monkeypatch):
+    from app import realtime
+
+    monkeypatch.setattr(
+        realtime, "workflow", Workflow(MemoryService(sessions), Model(), Search())
+    )
+    monkeypatch.setattr(realtime, "AsyncSessionLocal", sessions)
+    packets = []
+
+    async def send(channel, packet, to):
+        assert channel == "ag-ui" and to == "private"
+        packets.append(packet)
+
+    session = {"user_id": request_data.user_id}
+    chat = str(request_data.chat_id)
+    await realtime.submit(
+        "private", session, chat, "typed-1", request_data.question, send
+    )
+    await session["answer"]
+    assert [p["seq"] for p in packets] == list(range(1, len(packets) + 1))
+    assert len({p["runId"] for p in packets}) == 1
+    assert [p["event"]["type"] for p in packets if p["event"]["type"] != "CUSTOM"] == [
+        "RUN_STARTED",
+        "TEXT_MESSAGE_START",
+        "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_CONTENT",
+        "TEXT_MESSAGE_END",
+        "RUN_FINISHED",
+    ]
+    assert packets[-2]["event"]["value"][0]["url"] == ANCHOR.metadata["source_url"]
+    assert len(await read(sessions, request_data)) == 2
+    await realtime.submit(
+        "private", session, chat, "typed-1", request_data.question, send
+    )
+    assert len(await read(sessions, request_data)) == 2
+    await realtime.serve("private", {"user_id": -1}, chat, "bad", "private", send)
+    assert packets[-1]["event"]["type"] == "RUN_ERROR"
+    assert len(await read(sessions, request_data)) == 2
+
+
+async def test_realtime_cancel_private_tool(sessions, request_data, monkeypatch):
+    from app import realtime
+    from app.workflow.state import Event as PublicEvent
+
+    entered = asyncio.Event()
+
+    class Blocking:
+        async def run(self, request, emit):
+            await emit(PublicEvent("started", request_data.chat_id))
+            await emit(
+                PublicEvent(
+                    "tool_start", request_data.chat_id, "t1", tool_name="get_attachment"
+                )
+            )
+            entered.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(realtime, "workflow", Blocking())
+    monkeypatch.setattr(realtime, "AsyncSessionLocal", sessions)
+    packets = []
+
+    async def send(channel, payload, to):
+        packets.append(payload["event"])
+
+    session = {"user_id": request_data.user_id}
+    await realtime.submit(
+        "s", session, str(request_data.chat_id), "voice", "final speech", send
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+    await realtime.stop(session)
+    assert [p["type"] for p in packets] == [
+        "RUN_STARTED",
+        "TOOL_CALL_START",
+        "TOOL_CALL_ARGS",
+        "TOOL_CALL_END",
+        "CUSTOM",
+        "RUN_FINISHED",
+    ]
+    assert packets[2]["delta"] == "{}" and packets[-2]["name"] == "cancelled"
+
+
+async def test_authenticated_polling_text_without_voice(
+    sessions, request_data, monkeypatch
+):
+    import json
+    from types import SimpleNamespace
+    from httpx import ASGITransport, AsyncClient
+    from app import realtime, voice
+    from app.main import app
+    from app.core.security import create_access_token
+
+    async def active_user(token, db):
+        return SimpleNamespace(id=request_data.user_id, is_active=True)
+
+    monkeypatch.setattr(voice, "get_current_user", active_user)
+    monkeypatch.setattr(voice, "model", None)
+    monkeypatch.setattr(
+        realtime, "workflow", Workflow(MemoryService(sessions), Model(), Search())
+    )
+    monkeypatch.setattr(realtime, "AsyncSessionLocal", sessions)
+    token, _ = create_access_token(request_data.user_id)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        params = {"transport": "polling", "EIO": "4"}
+        opened = await client.get("/socket.io/", params=params)
+        params["sid"] = json.loads(opened.text[1:])["sid"]
+        try:
+            await client.post(
+                "/socket.io/",
+                params=params,
+                content="40" + json.dumps({"accessToken": token}),
+            )
+            assert (await client.get("/socket.io/", params=params)).text.startswith(
+                "40"
+            )
+            data = {
+                "id": uuid4().hex,
+                "type": "text",
+                "chatId": str(request_data.chat_id),
+                "text": request_data.question,
+            }
+            await client.post(
+                "/socket.io/",
+                params=params,
+                content="42" + json.dumps(["control", data]),
+            )
+            received = []
+            async with asyncio.timeout(10):
+                while not received or received[-1]["event"]["type"] not in (
+                    "RUN_FINISHED",
+                    "RUN_ERROR",
+                ):
+                    res = await client.get("/socket.io/", params=params)
+                    for part in res.text.split(chr(30)):
+                        if part.startswith("42"):
+                            channel, packet = json.loads(part[2:])
+                            assert (
+                                channel == "ag-ui" and packet["requestId"] == data["id"]
+                            )
+                            received.append(packet)
+            assert received[-1]["event"]["type"] == "RUN_FINISHED"
+            assert (
+                "".join(e["event"].get("delta", "") for e in received)
+                == (await read(sessions, request_data))[-1].content
+            )
+        finally:
+            await client.post("/socket.io/", params=params, content="1")

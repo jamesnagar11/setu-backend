@@ -19,6 +19,9 @@ def snapshot(tmp_path, monkeypatch):
     dest = tmp_path / "context.sqlite"
     monkeypatch.setattr(index, "DEFAULT_INDEX", dest)
     src = Catalog(catalog)
+    from app.rag.corpus import corpus
+
+    corpus.check_catalog(src.db, initialize=True)
     points = []
     for i in range(4):
         pid = str(uuid4())

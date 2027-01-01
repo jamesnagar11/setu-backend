@@ -18,14 +18,19 @@ from app.agent.providers import (
     ToolRequestError,
 )
 from app.agent.tools import PAST_CITATIONS_TOOL, TOOLS, execute
-from app.agent.tools.citations import DEFAULT_LIMIT, MAX_LIMIT, chunk_texts, load_past_citations
+from app.agent.tools.citations import (
+    DEFAULT_LIMIT,
+    MAX_LIMIT,
+    chunk_texts,
+    load_past_citations,
+)
 from app.agent.tools.document import READ, indexed_document, read_document
 from app.chat.service import record_tool
 from app.core.config import settings
 from app.memory.context.budget import encode
-from app.rag.services.retrieval.terms import coverage
 
 from ..intent import Intent
+from ..state import Event as PublicEvent
 from ..state import Run, State
 from .evidence import instructions, prompt
 
@@ -35,7 +40,10 @@ UNSAFE = re.compile(
     re.IGNORECASE,
 )
 CONTROL_PREFIX = re.compile(r"\b(?:ASK|UNKNOWN|CLOCK|CHAT):\s*", re.IGNORECASE)
-THINK_TAG = re.compile(r"<(?:think|thinking|reasoning)>.*?</(?:think|thinking|reasoning)>|</?(?:think|thinking|reasoning)>", re.IGNORECASE | re.DOTALL)
+THINK_TAG = re.compile(
+    r"<(?:think|thinking|reasoning)>.*?</(?:think|thinking|reasoning)>|</?(?:think|thinking|reasoning)>",
+    re.IGNORECASE | re.DOTALL,
+)
 UNSAFE_SCHEME = re.compile(r"\b(?:javascript|data):[^\s<>\"'\])]*", re.IGNORECASE)
 URL_RE = re.compile(r"https?://[^\s<>\"'\])]+", re.IGNORECASE)
 DOMAIN_RE = re.compile(
@@ -134,9 +142,7 @@ def sanitize_output(text: str, verified: dict[str, set[str]]) -> tuple[str, dict
     """Keep natural text intact; mask only unverified emails, URLs, domains, and control artifacts."""
     stats = {"masked_emails": 0, "masked_urls": 0, "masked_domains": 0}
     cleaned = THINK_TAG.sub("", text)
-    cleaned = "".join(
-        ch for ch in cleaned if ord(ch) >= 32 or ch in "\n\r\t"
-    )
+    cleaned = "".join(ch for ch in cleaned if ord(ch) >= 32 or ch in "\n\r\t")
     cleaned = CONTROL_PREFIX.sub("", cleaned)
     cleaned = UNSAFE_SCHEME.sub("[removed]", cleaned)
 
@@ -166,7 +172,10 @@ def sanitize_output(text: str, verified: dict[str, set[str]]) -> tuple[str, dict
     def check_domain(match: re.Match[str]) -> str:
         value = match.group(0)
         low = value.casefold()
-        if low in verified["domains"] or low.removeprefix("www.") in verified["domains"]:
+        if (
+            low in verified["domains"]
+            or low.removeprefix("www.") in verified["domains"]
+        ):
             return value
         stats["masked_domains"] += 1
         return "[removed]"
@@ -270,7 +279,9 @@ async def cited(run: Run, state: State, label: int, claim: str):
         if attachment and all(s.url != attachment.url for s in sources):
             sources.append(attachment)
     await run.publish(
-        (" " if run.text else "") + (cleaned + " " if cleaned else "") + f"[{position}]",
+        (" " if run.text else "")
+        + (cleaned + " " if cleaned else "")
+        + f"[{position}]",
         sources,
     )
 
@@ -492,6 +503,9 @@ async def tools(state: State, runtime: Runtime[Run]) -> State:
     seen = state["seen_calls"].copy()
     documents = state.get("documents", {}).copy()
     for call in state["requests"]:
+        await run.emit(
+            PublicEvent("tool_start", run.turn_id, call.id, tool_name=call.name)
+        )
         seen.append(encode([call.name, call.arguments]))
         stored_result = None
         if call.name == PAST_CITATIONS_TOOL.name:
@@ -577,6 +591,14 @@ async def tools(state: State, runtime: Runtime[Run]) -> State:
                 else (stored_result if stored_result is not None else result),
                 failed=failed,
             )
+        await run.emit(
+            PublicEvent(
+                "tool_end",
+                run.turn_id,
+                call.id,
+                tool_name="failed" if failed else "completed",
+            )
+        )
         messages.extend(
             [
                 Message(role="assistant", tool_call=call),

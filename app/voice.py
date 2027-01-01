@@ -10,12 +10,14 @@ import socketio
 import webrtcvad
 from vosk import KaldiRecognizer, Model
 
-from app.hinglish import HinglishModel, HinglishStream, SpeechGate
+from app import realtime
 from app.auth.dependencies import get_current_user
 from app.core.config import settings
 from app.core.exceptions import AuthenticationError
-from app.core.security import ACCESS_COOKIE as COOKIE, decode_token
+from app.core.security import ACCESS_COOKIE as COOKIE
+from app.core.security import decode_token
 from app.db.session import AsyncSessionLocal
+from app.hinglish import HinglishModel, HinglishStream, SpeechGate
 
 logger = logging.getLogger(__name__)
 RATE = 16000
@@ -24,8 +26,11 @@ FRAME_BYTES = 640
 END_FRAMES = 45
 MAX_TURN_FRAMES = 3000
 sio = socketio.AsyncServer(
-    async_mode="asgi", async_handlers=False, transports=["polling"],
-    cors_allowed_origins=settings.CORS_ORIGINS, max_http_buffer_size=131072,
+    async_mode="asgi",
+    async_handlers=False,
+    transports=["polling"],
+    cors_allowed_origins=settings.CORS_ORIGINS,
+    max_http_buffer_size=131072,
 )
 model = None
 workers = asyncio.Semaphore(settings.VOICE_WORKERS)
@@ -46,7 +51,9 @@ class Capture:
         self.capture_id = capture_id
         self.mode = mode
         self.bilingual = isinstance(model, HinglishModel)
-        self.vad = SpeechGate(settings.VOICE_VAD_PATH) if self.bilingual else webrtcvad.Vad(2)
+        self.vad = (
+            SpeechGate(settings.VOICE_VAD_PATH) if self.bilingual else webrtcvad.Vad(2)
+        )
         self.pause_budget = 120
         self.before = deque(maxlen=20 if self.bilingual else 10)
         self.muted = False
@@ -65,7 +72,11 @@ class Capture:
         if isinstance(self.recognizer, HinglishStream):
             suffix = self.recognizer.transcript(final)
         else:
-            tail = json.loads(self.recognizer.FinalResult() if final else self.recognizer.PartialResult())
+            tail = json.loads(
+                self.recognizer.FinalResult()
+                if final
+                else self.recognizer.PartialResult()
+            )
             suffix = tail.get("text" if final else "partial")
         text = " ".join(filter(None, [*self.segments, suffix]))
         return {"type": "transcript", "id": self.turn, "text": text, "final": final}
@@ -74,7 +85,12 @@ class Capture:
         if self.recognizer:
             result = self.transcript(True)
         elif self.mode == "dictation":
-            result = {"type": "transcript", "id": self.capture_id, "text": "", "final": True}
+            result = {
+                "type": "transcript",
+                "id": self.capture_id,
+                "text": "",
+                "final": True,
+            }
         else:
             return []
         self.reset()
@@ -86,14 +102,48 @@ class Capture:
         words = self.last_caption.lower().rstrip(".!? ,").split()
         if not words:
             return 150
-        if words[-1] in {"and", "or", "but", "the", "my", "to", "if", "because",
-                         "aur", "ki", "agar", "mera", "meri", "mujhe", "umm", "uh"}:
+        if words[-1] in {
+            "and",
+            "or",
+            "but",
+            "the",
+            "my",
+            "to",
+            "if",
+            "because",
+            "aur",
+            "ki",
+            "agar",
+            "mera",
+            "meri",
+            "mujhe",
+            "umm",
+            "uh",
+        }:
             return 175
-        question_words = {"where", "when", "who", "which", "what", "why", "how",
-                          "kahan", "kahaan", "kab", "kaise", "kya", "kaun", "kitna"}
+        question_words = {
+            "where",
+            "when",
+            "who",
+            "which",
+            "what",
+            "why",
+            "how",
+            "kahan",
+            "kahaan",
+            "kab",
+            "kaise",
+            "kya",
+            "kaun",
+            "kitna",
+        }
         hindi_ending = words[-1] in {"hai", "hain", "karoon", "karun", "hoga", "hogi"}
-        english_question = self.last_caption.endswith("?") and words[0] in question_words
-        if len(words) >= 5 and (english_question or (hindi_ending and question_words.intersection(words))):
+        english_question = (
+            self.last_caption.endswith("?") and words[0] in question_words
+        )
+        if len(words) >= 5 and (
+            english_question or (hindi_ending and question_words.intersection(words))
+        ):
             return 65
         return self.pause_budget
 
@@ -101,21 +151,27 @@ class Capture:
         events = []
         pending = bytearray()
         for offset in range(0, len(data), FRAME_BYTES):
-            frame = data[offset:offset + FRAME_BYTES]
+            frame = data[offset : offset + FRAME_BYTES]
             speech = self.vad.is_speech(frame, RATE)
             if self.recognizer is None:
                 self.before.append(frame)
                 self.onset = self.onset + 1 if speech else 0
                 if self.onset < 2:
                     continue
-                self.recognizer = HinglishStream(model) if isinstance(model, HinglishModel) else KaldiRecognizer(model, RATE)
+                self.recognizer = (
+                    HinglishStream(model)
+                    if isinstance(model, HinglishModel)
+                    else KaldiRecognizer(model, RATE)
+                )
                 self.turn = self.capture_id if self.mode == "dictation" else uuid4().hex
                 events.append({"type": "speech.start", "id": self.turn})
                 pending.extend(b"".join(self.before))
                 self.before.clear()
             else:
                 if self.bilingual and speech and self.quiet >= 12:
-                    self.pause_budget = min(165, max(self.pause_budget, self.quiet + 20))
+                    self.pause_budget = min(
+                        165, max(self.pause_budget, self.quiet + 20)
+                    )
                 if speech and self.pause_tail:
                     pending.extend(b"".join(self.pause_tail))
                     self.pause_tail.clear()
@@ -136,7 +192,9 @@ class Capture:
                 if preview["text"] != self.last_caption:
                     self.last_caption = preview["text"]
                     events.append(preview)
-            if (self.mode == "hands-free" and self.quiet >= self.endpoint_frames()) or self.frames >= MAX_TURN_FRAMES:
+            if (
+                self.mode == "hands-free" and self.quiet >= self.endpoint_frames()
+            ) or self.frames >= MAX_TURN_FRAMES:
                 if pending:
                     self.decode(bytes(pending))
                     pending.clear()
@@ -160,8 +218,15 @@ class Capture:
 
 async def publish(sid, events):
     for event in events:
-        if event["type"] == "transcript" and event["final"] and event["text"] and settings.VOICE_LOG_TRANSCRIPTS:
-            await asyncio.to_thread(logger.info, "Voice transcript [%s]: %r", event["id"], event["text"])
+        if (
+            event["type"] == "transcript"
+            and event["final"]
+            and event["text"]
+            and settings.VOICE_LOG_TRANSCRIPTS
+        ):
+            await asyncio.to_thread(
+                logger.info, "Voice transcript [%s]: %r", event["id"], event["text"]
+            )
         await sio.emit("assistant", {"v": 1, **event}, to=sid)
 
 
@@ -182,13 +247,15 @@ async def connect(sid, environ, auth):
             raise ValueError
     except (AuthenticationError, KeyError, ValueError):
         raise socketio.exceptions.ConnectionRefusedError("unauthenticated") from None
-    if model is None:
-        raise socketio.exceptions.ConnectionRefusedError("Speech model is unavailable.")
     if len(sessions) >= settings.VOICE_MAX_SESSIONS:
         raise socketio.exceptions.ConnectionRefusedError("Voice service is busy.")
     session = {
-        "user_id": user.id, "expires": claims["exp"], "capture": None,
-        "credit": 64000, "clock": time.monotonic(), "queue": asyncio.Queue(maxsize=40),
+        "user_id": user.id,
+        "expires": claims["exp"],
+        "capture": None,
+        "credit": 64000,
+        "clock": time.monotonic(),
+        "queue": asyncio.Queue(maxsize=40),
     }
     sessions[sid] = session
     session["worker"] = asyncio.create_task(process_capture(sid, session))
@@ -199,13 +266,25 @@ async def disconnect(sid, reason):
     session = sessions.pop(sid, None)
     if session and session["worker"] is not asyncio.current_task():
         session["worker"].cancel()
+        await asyncio.gather(session["worker"], return_exceptions=True)
+    if session:
+        await realtime.stop(session)
 
 
 async def authorized(sid):
     session = sessions.get(sid)
     if session and session["expires"] > time.time():
         return session
-    await publish(sid, [{"type": "error", "code": "unauthenticated", "message": "Your session expired. Sign in again."}])
+    await publish(
+        sid,
+        [
+            {
+                "type": "error",
+                "code": "unauthenticated",
+                "message": "Your session expired. Sign in again.",
+            }
+        ],
+    )
     await sio.disconnect(sid)
     return None
 
@@ -217,10 +296,16 @@ async def enqueue(sid, kind, value):
     try:
         session["queue"].put_nowait((kind, value))
     except asyncio.QueueFull:
-        await publish(sid, [{
-            "type": "error", "code": "voice_overloaded",
-            "message": "Speech processing fell behind. Start hands-free again.",
-        }])
+        await publish(
+            sid,
+            [
+                {
+                    "type": "error",
+                    "code": "voice_overloaded",
+                    "message": "Speech processing fell behind. Start hands-free again.",
+                }
+            ],
+        )
         await sio.disconnect(sid)
 
 
@@ -228,6 +313,8 @@ async def process_capture(sid, session):
     try:
         while True:
             kind, value = await session["queue"].get()
+            if not await authorized(sid):
+                return
             if kind == "audio":
                 await recognize_audio(sid, session, value)
             else:
@@ -235,28 +322,46 @@ async def process_capture(sid, session):
     except Exception:
         logger.exception("Voice session processing failed")
         if sid in sessions:
-            await publish(sid, [{
-                "type": "error", "code": "stt_failed",
-                "message": "Speech recognition failed. Try again.",
-            }])
+            await publish(
+                sid,
+                [
+                    {
+                        "type": "error",
+                        "code": "stt_failed",
+                        "message": "Speech recognition failed. Try again.",
+                    }
+                ],
+            )
             await sio.disconnect(sid)
 
 
 @sio.on("audio")
 async def audio(sid, data):
-    if not isinstance(data, bytes) or not 0 < len(data) <= 6400 or len(data) % FRAME_BYTES:
+    if (
+        not isinstance(data, bytes)
+        or not 0 < len(data) <= 6400
+        or len(data) % FRAME_BYTES
+    ):
         return
     session = sessions.get(sid)
     if not session:
         return
     now = time.monotonic()
-    session["credit"] = min(64000, session["credit"] + (now - session["clock"]) * 35200) - len(data)
+    session["credit"] = min(
+        64000, session["credit"] + (now - session["clock"]) * 35200
+    ) - len(data)
     session["clock"] = now
     if session["credit"] < 0:
-        await publish(sid, [{
-            "type": "error", "code": "audio_rate",
-            "message": "Audio arrived faster than the session could accept it.",
-        }])
+        await publish(
+            sid,
+            [
+                {
+                    "type": "error",
+                    "code": "audio_rate",
+                    "message": "Audio arrived faster than the session could accept it.",
+                }
+            ],
+        )
         await sio.disconnect(sid)
         return
     await enqueue(sid, "audio", data)
@@ -270,7 +375,7 @@ async def recognize_audio(sid, session, data):
         events = await asyncio.to_thread(capture.feed, data)
     if capture.mode == "dictation" and any(event.get("final") for event in events):
         session["capture"] = None
-    await publish(sid, events)
+    await deliver(sid, session, events)
 
 
 @sio.on("control")
@@ -285,21 +390,57 @@ async def apply_control(sid, session, event):
     if not isinstance(capture_id, str) or not 0 < len(capture_id) <= 80:
         return
     if kind == "capture.start" and event.get("mode") in ("dictation", "hands-free"):
+        if model is None:
+            await publish(
+                sid,
+                [
+                    {
+                        "type": "error",
+                        "id": capture_id,
+                        "code": "speech_unavailable",
+                        "message": "Speech is unavailable. You can type instead.",
+                    }
+                ],
+            )
+            return
+        session["chat"] = event.get("chatId")
         session["capture"] = await asyncio.to_thread(Capture, capture_id, event["mode"])
     elif kind == "text":
-        await publish(sid, [{"type": "error", "id": capture_id, "code": "answers_pending", "message": "Live mode currently supports speech transcription. Campus answers are pending."}])
+        await realtime.submit(
+            sid, session, event.get("chatId"), capture_id, event.get("text"), sio.emit
+        )
+    elif kind == "cancel" and session.get("last_key") == capture_id:
+        await realtime.stop(session)
     elif capture and capture_id == capture.capture_id:
         if kind == "capture.end":
             session["capture"] = None
             async with workers:
                 events = await asyncio.to_thread(capture.finish)
-            await publish(sid, events)
+            await deliver(sid, session, events)
         elif kind == "capture.mute" and isinstance(event.get("muted"), bool):
             capture.muted = event["muted"]
             if capture.muted:
                 async with workers:
                     events = await asyncio.to_thread(capture.finish)
-                await publish(sid, events)
+                await deliver(sid, session, events)
         elif kind == "cancel":
             session["capture"] = None
             await publish(sid, [{"type": "cancelled", "id": capture_id}])
+
+
+async def deliver(sid, session, events):
+    for ev in events:
+        if ev["type"] == "speech.start":
+            await realtime.stop(session)
+        await publish(sid, [ev])
+        if (
+            ev["type"] == "transcript"
+            and ev["final"]
+            and ev["text"].strip()
+            and session.get("capture")
+            and session["capture"].mode == "hands-free"
+            and await authorized(sid)
+        ):
+            await realtime.submit(
+                sid, session, session.get("chat"), ev["id"], ev["text"], sio.emit
+            )

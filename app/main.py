@@ -44,7 +44,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         memory = _app.state.memory = MemoryService(
             counter=provider.counter, summarizer=summarizer
         )
-        await load_model()
+        try:
+            await load_model()
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Speech unavailable. Text remains enabled."
+            )
         if settings.MEMORY_SUMMARY_WORKER:
             worker = asyncio.create_task(memory.summaries.worker())
         async with AsyncExitStack() as stack:
@@ -54,7 +59,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             )
             if settings.PRELOAD_RETRIEVER:
                 _app.state.retriever = await search.open()
+            from app import realtime
+
+            realtime.workflow = _app.state.workflow
             yield
+            realtime.workflow = None
     finally:
         if worker:
             worker.cancel()
